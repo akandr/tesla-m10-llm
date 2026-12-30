@@ -1,0 +1,18 @@
+# NemoChonk 95B, 64k entry, 53 W, 1.6k tokens of context. Median time of one verification step by draft length.
+# Measured before patch 0007 merged the checkpoint copies (about 40 ms less per draft longer than one token since then).
+draft_tokens,step_ms
+1,78
+2,212
+3,222
+5,283
+6,298
+7,318
+8,386
+12,427
+17,505
+20,545
+24,605
+28,647
+32,730
+48,951
+63,1045

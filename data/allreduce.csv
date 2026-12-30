@@ -1,0 +1,8 @@
+# Time of one reduction of F32 values over four GPUs, microseconds (test-backend-allreduce perf), 45 W limit.
+# fallback: upstream without NCCL. patch: patch 0003 with GGML_CUDA_AR_BF16_THRESHOLD=0, the setting of this repository.
+# patch_bf16: the upstream default, partial sums travel as BF16.
+elements,fallback_us,patch_us,patch_bf16_us
+1024,101.1,25.0,25.6
+4096,121.2,40.3,30.5
+65536,489.9,385.0,206.7
+1048576,4534,5928,3064

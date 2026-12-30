@@ -1,0 +1,9 @@
+# Lightning indexer on one GM107, 232000 keys, microseconds per call (test-backend-ops perf).
+# upstream: e251ff1. pr33993: llama.cpp pull request 33993 (one token stays on the upstream kernel). key: this repository.
+tokens,upstream,pr33993,key
+1,4165,4163,1098
+2,8319,3711,1501
+3,12488,3786,1998
+4,16650,3818,2505
+6,24959,9288,3233
+7,29117,9309,3763

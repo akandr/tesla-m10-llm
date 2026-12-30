@@ -1,0 +1,8 @@
+# NemoChonk 95B, one prompt read with -ub 2048, 1536 hot experts, 53 W, tokens per second.
+# Every step keeps the ones before it.
+step,tokens_15927,tokens_54751
+dense attention kernel,103.67,83.30
+sparse attention kernel,107.82,98.19
+indexer through SGEMM,110.23,107.30
+AllReduce summed on the host,121.56,117.44
+experts uploaded during computation,144.68,138.38

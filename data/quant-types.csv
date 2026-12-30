@@ -1,0 +1,13 @@
+# Qwen2.5-Coder-7B on one GPU, llama-bench tg128, tokens per second. Clean master e251ff1 and the same commit
+# with patch 0001 only. Two pairs per type, the second in reverse order, 45 W limit, start below 60 C.
+quant,master_tps,patch_tps
+Q2_K,7.67,9.78
+Q3_K_M,6.65,8.38
+Q4_0,7.49,12.05
+Q4_K_M,6.08,8.96
+Q5_K_M,5.68,7.79
+Q6_K,5.36,7.51
+Q8_0,6.34,8.27
+IQ2_M,5.24,6.45
+IQ3_XS,5.00,5.95
+IQ4_XS,6.72,10.55

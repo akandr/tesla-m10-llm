@@ -1,0 +1,8 @@
+# NemoChonk 95B, tensor split on four GPUs with the 53 W limit, context 8192, -t 4, fixed text of 1004 tokens on five topics fed
+# one token per batch. The same number of experts on the GPUs as whole layers (layers_*) or as a set chosen from
+# all 28 layers (static_*: fixed list from routing traces, adaptive_*: LLAMA_MOE_HOT_ADAPT=1, margin 5).
+# tps: tokens per second. share: percent of the expert calls computed on the GPUs. vram: MiB per GPU.
+experts_on_gpus,layers,layers_vram,layers_tps,layers_share,static_tps,hot_vram,adaptive_tps,adaptive_share
+3072,6,4049,14.06,21.4,17.58,4078,18.42,65.9
+4608,9,5773,15.15,32.1,19.05,5810,19.63,76.3
+6144,12,6480,16.00,42.9,20.13,6526,20.50,83.8
