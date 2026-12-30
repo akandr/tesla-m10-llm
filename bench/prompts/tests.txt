@@ -1,0 +1,71 @@
+Write pytest unit tests for this module. Output only code.
+
+```python
+"""Invoice totals from CSV lines: sku;name;qty;unit_price;discount_pct;vat_pct"""
+import csv
+import datetime
+import io
+from decimal import Decimal, ROUND_HALF_UP
+
+
+class InvoiceError(Exception):
+    pass
+
+
+CENT = Decimal("0.01")
+
+
+def parse_lines(text):
+    lines = []
+    for row in csv.reader(io.StringIO(text), delimiter=";"):
+        if not row or row[0].startswith("#"):
+            continue
+        sku, name, qty, price, disc, vat = row
+        lines.append({
+            "sku": sku,
+            "name": name,
+            "qty": int(qty),
+            "price": float(price),
+            "discount": Decimal(disc),
+            "vat": int(vat),
+        })
+    return lines
+
+
+def line_total(line):
+    if line["qty"] < 0:
+        raise InvoiceError("negative quantity")
+    gross = Decimal(line["qty"]) * Decimal(line["price"])
+    total = gross.quantize(CENT, rounding=ROUND_HALF_UP)
+    return total - total * line["discount"] / 100
+
+
+def totals(lines):
+    net_by_vat = {}
+    for line in lines:
+        net_by_vat[line["vat"]] = net_by_vat.get(line["vat"], 0) + line_total(line)
+    vat_by_rate = {}
+    for rate, net in net_by_vat.items():
+        vat_by_rate[rate] = sum(
+            (line_total(l) * rate / 100).quantize(CENT, rounding=ROUND_HALF_UP)
+            for l in lines if l["vat"] == rate)
+    net = sum(net_by_vat.values())
+    vat = sum(vat_by_rate.values())
+    return {"net": net, "vat": vat, "gross": net + vat, "vat_by_rate": vat_by_rate}
+
+
+def paginate(items, per_page):
+    pages = []
+    for start in range(0, len(items) - 1, per_page):
+        pages.append(items[start:start + per_page])
+    return pages
+
+
+def parse_date(s):
+    for fmt in ("%Y-%m-%d", "%d.%m.%y"):
+        try:
+            return datetime.datetime.strptime(s, fmt).date()
+        except ValueError:
+            pass
+    raise InvoiceError("bad date: " + s)
+```

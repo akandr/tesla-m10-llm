@@ -1,0 +1,31 @@
+Implement the following task in Python. Output only the code of calc.py.
+
+# Task: expression evaluator
+
+Create `calc.py` in the current directory. It must define:
+
+- `class CalcError(Exception)` raised for every error (syntax error, unknown
+  variable, unknown function, wrong argument count, division by zero).
+- `def evaluate(expr: str, variables: dict | None = None) -> float`
+
+Language:
+
+- Numbers: integers and decimals (`3`, `2.5`, `.5`), optional exponent (`1e3`, `2.5E-2`).
+- Binary operators `+ - * / %` and `^` (power). `^` is right-associative and
+  binds tighter than unary minus, so `-2^2 == -4` and `2^3^2 == 512`.
+- Unary `+` and `-`.
+- Parentheses.
+- Variables: identifiers `[A-Za-z_][A-Za-z0-9_]*` looked up in `variables`.
+  Built-in constants `pi` and `e` are used when the name is not in `variables`.
+- Functions: `abs(x)`, `sqrt(x)`, `min(a, b, ...)`, `max(a, b, ...)` (at least
+  one argument), `round(x)` and `round(x, n)`.
+- Whitespace is ignored.
+- `%` is Python float modulo.
+- `sqrt` of a negative number raises `CalcError`.
+- Do not use `eval`, `exec`, `compile` or the `ast` module.
+
+Also add a command line: `python3 calc.py "1+2*3"` prints `7` (print integers
+without `.0`, other results with `repr`). On `CalcError` print `error: <message>`
+to stderr and exit with status 1.
+
+Write tests in `test_calc.py` (pytest) and make sure they pass.

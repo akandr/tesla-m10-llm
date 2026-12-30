@@ -1,0 +1,116 @@
+{
+ "1 stock, layer split": {
+  "build": "stock",
+  "args": "-lm dio -fitt 2560 -t 4 -b 2048 -ub 2048 -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1"
+ },
+ "2 kernels": {
+  "build": "m10",
+  "args": "-lm dio -fitt 2560 -t 4 -b 2048 -ub 2048 -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1"
+ },
+ "3 tensor split": {
+  "build": "m10",
+  "env": {
+   "GGML_CUDA_GRAPH_FORCE": 1,
+   "GGML_CUDA_AR_BF16_THRESHOLD": 0,
+   "LLAMA_NEMOCHONK_TENSOR": 1
+  },
+  "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 2048 -ub 512 -ot 'blk[.](3|4|5|7|8|9|10|12|13|14|15|17|18|19|20|22|23|24|25)[.]ffn_(up|down)_exps[.]weight=CPU'"
+ },
+ "4 prompt experts on GPU": {
+  "build": "m10",
+  "env": {
+   "GGML_CUDA_GRAPH_FORCE": 1,
+   "GGML_CUDA_AR_BF16_THRESHOLD": 0,
+   "LLAMA_NEMOCHONK_TENSOR": 1,
+   "GGML_META_OP_OFFLOAD": 1
+  },
+  "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 2048 -ub 512 -ot 'blk[.](3|4|5|7|8|9|10|12|13|14|15|17|18|19|20|22|23|24|25)[.]ffn_(up|down)_exps[.]weight=CPU'"
+ },
+ "5 adaptive hot set": {
+  "build": "m10",
+  "env": {
+   "GGML_CUDA_GRAPH_FORCE": 1,
+   "GGML_CUDA_AR_BF16_THRESHOLD": 0,
+   "LLAMA_NEMOCHONK_TENSOR": 1,
+   "GGML_META_OP_OFFLOAD": 1,
+   "GGML_META_FAST_HOST_INPUT": 1,
+   "GGML_CUDA_HOST_MMAP": 4,
+   "GGML_META_OP_OFFLOAD_MIN": 384,
+   "LLAMA_MOE_HOT_ADAPT": 1,
+   "LLAMA_MOE_HOT_MARGIN": 4,
+   "LLAMA_MOE_HOT_DECAY": 0.98,
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-4608.txt"
+  },
+  "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 2048 -ub 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU'"
+ },
+ "6 prompt path": {
+  "build": "m10",
+  "env": {
+   "GGML_CUDA_GRAPH_FORCE": 1,
+   "GGML_CUDA_AR_BF16_THRESHOLD": 0,
+   "LLAMA_NEMOCHONK_TENSOR": 1,
+   "GGML_META_OP_OFFLOAD": 1,
+   "GGML_META_FAST_HOST_INPUT": 1,
+   "GGML_CUDA_HOST_MMAP": 4,
+   "GGML_META_OP_OFFLOAD_MIN": 384,
+   "LLAMA_MOE_HOT_ADAPT": 1,
+   "LLAMA_MOE_HOT_MARGIN": 4,
+   "LLAMA_MOE_HOT_DECAY": 0.98,
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-3840.txt",
+   "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4,
+   "GGML_CUDA_INDEXER_GEMM": 64,
+   "GGML_CUDA_AR_HOST_SUM": 4194304,
+   "GGML_SCHED_EARLY_COPY": 11,
+   "LLAMA_MOE_HOT_IDS_FIRST": 384
+  },
+  "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU'"
+ },
+ "7 indexer kernel": {
+  "build": "m10",
+  "env": {
+   "GGML_CUDA_GRAPH_FORCE": 1,
+   "GGML_CUDA_AR_BF16_THRESHOLD": 0,
+   "LLAMA_NEMOCHONK_TENSOR": 1,
+   "GGML_META_OP_OFFLOAD": 1,
+   "GGML_META_FAST_HOST_INPUT": 1,
+   "GGML_CUDA_HOST_MMAP": 4,
+   "GGML_META_OP_OFFLOAD_MIN": 384,
+   "LLAMA_MOE_HOT_ADAPT": 1,
+   "LLAMA_MOE_HOT_MARGIN": 4,
+   "LLAMA_MOE_HOT_DECAY": 0.98,
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-3840.txt",
+   "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4,
+   "GGML_CUDA_INDEXER_GEMM": 64,
+   "GGML_CUDA_AR_HOST_SUM": 4194304,
+   "GGML_SCHED_EARLY_COPY": 11,
+   "LLAMA_MOE_HOT_IDS_FIRST": 384,
+   "GGML_CUDA_INDEXER_KEY": 1
+  },
+  "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU'"
+ },
+ "8 smaller buffers, larger hot set": {
+  "build": "m10",
+  "env": {
+   "GGML_CUDA_GRAPH_FORCE": 1,
+   "GGML_CUDA_AR_BF16_THRESHOLD": 0,
+   "LLAMA_NEMOCHONK_TENSOR": 1,
+   "GGML_META_OP_OFFLOAD": 1,
+   "GGML_META_FAST_HOST_INPUT": 1,
+   "GGML_CUDA_HOST_MMAP": 4,
+   "GGML_META_OP_OFFLOAD_MIN": 384,
+   "LLAMA_MOE_HOT_ADAPT": 1,
+   "LLAMA_MOE_HOT_MARGIN": 4,
+   "LLAMA_MOE_HOT_DECAY": 0.98,
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-4864.txt",
+   "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4,
+   "GGML_CUDA_INDEXER_GEMM": 64,
+   "GGML_CUDA_AR_HOST_SUM": 4194304,
+   "GGML_SCHED_EARLY_COPY": 11,
+   "LLAMA_MOE_HOT_IDS_FIRST": 384,
+   "GGML_CUDA_INDEXER_KEY": 1,
+   "LLAMA_MTP_OUT_ROWS": 1,
+   "GGML_META_ALLOC_SPLIT": 1
+  },
+  "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU'"
+ }
+}

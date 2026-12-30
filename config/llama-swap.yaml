@@ -1,0 +1,37 @@
+# llama-swap configuration for the patched build: one OpenAI-compatible endpoint, models loaded on demand.
+# Paths are examples. The long commands of the two models with experts in host RAM are in bench/models.json.
+healthCheckTimeout: 900
+startPort: 10001
+
+macros:
+  srv: >-
+    /opt/llama.cpp/build/bin/llama-server --host 127.0.0.1 --port ${PORT}
+    --jinja -fa on -np 1 -lzm off -lm none -ngl 99 -sm tensor
+  m: /models
+  # MTP head with one draft token. Longer drafts are slower on this card.
+  mtp1: --spec-type draft-mtp --spec-draft-n-max 1
+
+models:
+  cascade-3:
+    env: ["GGML_CUDA_GRAPH_FORCE=1", "GGML_CUDA_AR_BF16_THRESHOLD=0", "GGML_CUDA_AR_HOST_SUM=4194304"]
+    cmd: ${srv} -m ${m}/Nemotron-Labs-Cascade-3-30B-A3B-Q4_1.gguf -c 65536 -b 2048 -ub 2048
+  muse-glimmer:
+    # file rewritten with tools/kvdup.py (4 K/V heads)
+    env: ["GGML_CUDA_GRAPH_FORCE=1", "GGML_CUDA_AR_BF16_THRESHOLD=0", "GGML_CUDA_AR_HOST_SUM=4194304"]
+    cmd: ${srv} -m ${m}/Muse-Glimmer-1.5-30B-INT4-Q4_K-kv4.gguf -c 65536 -b 2048 -ub 2048
+  flint-1.1:
+    # file rewritten with tools/kq32.py (ffn_down in blocks of 32 values)
+    env: ["GGML_CUDA_GRAPH_FORCE=1", "GGML_CUDA_AR_BF16_THRESHOLD=0", "GGML_CUDA_AR_HOST_SUM=4194304", "LLAMA_MOE_AMAX_OFF=1"]
+    cmd: ${srv} -m ${m}/flint-v1.1-UD-Q4_K_XL-down32.gguf -c 65536 -b 1024 -ub 1024
+  bonsai-27b:
+    env: ["GGML_CUDA_GRAPH_FORCE=1", "GGML_CUDA_AR_BF16_THRESHOLD=0", "GGML_CUDA_AR_HOST_SUM=4194304",
+          "LLAMA_HDMD_MIXER_DEVS=2", "GGML_CUDA_MMVQ_PLANES=2"]
+    cmd: ${srv} -m ${m}/Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf -c 65536 -b 2048 -ub 2048 ${mtp1}
+  inkling-2-mini:
+    env: ["GGML_CUDA_GRAPH_FORCE=1", "GGML_CUDA_AR_BF16_THRESHOLD=0", "GGML_CUDA_AR_HOST_SUM=4194304",
+          "LLAMA_INKLING_TENSOR=1", "GGML_META_FATTN_BIAS=1"]
+    cmd: ${srv} -m ${m}/Inkling-2-Mini-UD-Q4_K_M.gguf -c 32768 -b 1024 -ub 1024
+  nemochonk-95b:
+    env: ["LLAMA=/opt/llama.cpp/build/bin", "MODELS=/models"]
+    cmd: /opt/tesla-m10-llm/config/nemochonk-95b.sh --host 127.0.0.1 --port ${PORT}
+    unloadTimeout: 60

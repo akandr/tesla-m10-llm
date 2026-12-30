@@ -1,0 +1,304 @@
+Review the following Python scripts. For each script give a short summary of what it does, then list concrete bugs or risky spots with line references, then propose one refactoring that would remove duplicated code across the scripts. Be specific and brief.
+
+### bench/perf2wide.py
+
+```python
+#!/usr/bin/env python3
+"""Turns perf2.sh output into one markdown table: kernel time per type and column count.
+
+Usage: perf2wide.py perf2.out [override.out ...]
+Each cell holds "master / PR" in microseconds per call and the ratio master/PR below 1.00 is
+marked with the ratio in brackets. Lines of later files replace cells of the first file, so a
+cell can be measured again after a table change (same line format, any first word).
+"""
+import collections
+import re
+import sys
+
+t = collections.defaultdict(dict)
+ids = collections.OrderedDict()
+for path in sys.argv[1:]:
+    seen = set()  # cells of this file: the first line of a cell drops what earlier files gave it
+    for line in open(path):
+        f = line.split()
+        if len(f) != 5:
+            continue
+        try:
+            us = float(f[4])
+        except ValueError:
+            continue
+        build = {'base': 'base', 'pr': 'pr', 't5': 'pr'}.get(f[1])
+        if build is None:
+            continue
+        m = re.match(r'MUL_MAT\(type_a=([^,]+),m=4096,n=(\d+),k=14336\)', f[3])
+        if m:
+            key = (m.group(1), int(m.group(2)))
+            if key not in seen:
+                seen.add(key)
+                t[key] = {}
+            t[key].setdefault(build, []).append(us)
+        elif f[3].startswith('MUL_MAT_ID'):
+            if f[3] not in seen:
+                seen.add(f[3])
+                ids[f[3]] = {}
+            ids[f[3]].setdefault(build, []).append(us)
+
+def mean(v):
+    return sum(v) / len(v)
+
+cols = sorted({n for _, n in t})
+types = []
+for ty, _ in t:
+    if ty not in types:
+        types.append(ty)
+print('| type | ' + ' | '.join('%d col' % n if n == 1 else '%d cols' % n for n in cols) + ' |')
+print('| --- | ' + ' | '.join('---:' for _ in cols) + ' |')
+for ty in types:
+    cells = []
+    for n in cols:
+        v = t.get((ty, n), {})
+        if 'base' not in v or 'pr' not in v:
+            cells.append('')
+            continue
+        b, p = mean(v['base']), mean(v['pr'])
+        cells.append('%.0f / %.0f (%.2f)' % (b, p, b / p))
+    if all(re.search(r'\((1\.00|0\.99|1\.01)\)$', c) for c in cells if c):
+        continue  # types that do not use MMVQ parameters
+    print('| %s | %s |' % (ty, ' | '.join(cells)))
+if ids:
+    print()
+    print('| MUL_MAT_ID case, 1 token | master us | PR us | master/PR |')
+    print('| --- | ---: | ---: | ---: |')
+    for case, v in ids.items():
+        if 'base' in v and 'pr' in v:
+            b, p = mean(v['base']), mean(v['pr'])
+            name = re.sub(r'MUL_MAT_ID\((.*)\)', r'\1', case).replace(',n=1,', ',')
+            if abs(b / p - 1) < 0.015:
+                continue
+            print('| %s | %.1f | %.1f | %.2f |' % (name, b, p, b / p))
+```
+
+### bench/mmqperf2tab.py
+
+```python
+#!/usr/bin/env python3
+"""Dense MUL_MAT kernel times of stage D and D2: cuBLAS path of master against MMQ, per column count.
+
+Usage: mmqperf2tab.py mmqperf.out mmqperf2.out [SAMPLER_DIR]
+
+Reads the "mmqperf <config> dense <case> <us> [@epoch]" lines of both files. For each type it prints
+master time divided by the time of the faster MMQ tile width, and the largest measured column count
+where MMQ is not slower than master. With SAMPLER_DIR (the <config>.csv files of mmqperf2.sh) it adds
+a second table for the stage D2 cases: mean core clock under load while the case ran, and the ratio
+of time multiplied by clock, which removes the clock that the power limit allowed from the comparison.
+"""
+import calendar
+import collections
+import os
+import re
+import sys
+import time
+
+t = collections.OrderedDict()
+ends = collections.defaultdict(list)
+for path in sys.argv[1:3]:
+    for line in open(path):
+        f = line.split()
+        if len(f) < 5 or f[0] != 'mmqperf' or f[2] != 'dense':
+            continue
+        try:
+            us = float(f[4])
+        except ValueError:
+            continue
+        m = re.search(r'type_a=([^,]+),m=4096,n=(\d+)', f[3])
+        key = (m.group(1), int(m.group(2)))
+        t.setdefault(key, {})[f[1]] = us
+        if len(f) > 5 and f[5].startswith('@'):
+            ends[f[1]].append((float(f[5][1:]), key))
+
+def best(v):
+    return min(v.get('mmq', 1e18), v.get('mmq32', 1e18))
+
+types = list(collections.OrderedDict((k[0], 1) for k in t))
+ns = sorted({k[1] for k in t})
+print('| type | ' + ' | '.join(str(n) for n in ns) + ' | MMQ not slower up to |')
+print('|---|' + '---:|' * (len(ns) + 1))
+for ty in types:
+    cells, last = [], 0
+    ok = True
+    for n in ns:
+        v = t.get((ty, n))
+        if not v or 'master' not in v or best(v) > 1e17:
+            cells.append('')
+            continue
+        r = v['master'] / best(v)
+        cells.append('%.2f' % r)
+        if r >= 1.0 and ok:
+            last = n
+        else:
+            ok = False
+    print('| %s | %s | %s |' % (ty, ' | '.join(cells), last if last else '-'))
+
+if len(sys.argv) > 3:
+    smp = {}
+    for cfg in ends:
+        rows = []
+        path = os.path.join(sys.argv[3], cfg + '.csv')
+        if not os.path.exists(path):
+            continue
+        for line in open(path):
+            f = [x.strip() for x in line.split(',')]
+            if len(f) < 5:
+                continue
+            try:
+                ts = calendar.timegm(time.strptime(f[0][:19], '%Y/%m/%d %H:%M:%S')) + float('0' + f[0][19:])
+                rows.append((ts, float(f[1]), float(f[2]), float(f[3])))
+            except ValueError:
+                continue
+        smp[cfg] = rows
+    clock = {}
+    for cfg, lst in ends.items():
+        lst.sort()
+        prev = lst[0][0] - 60
+        for end, key in lst:
+            s = [r for r in smp.get(cfg, []) if prev < r[0] <= end and r[3] >= 90]
+            if s:
+                clock[(cfg, key)] = (sum(r[1] for r in s) / len(s), sum(r[2] for r in s) / len(s), len(s))
+            prev = end
+    print()
+    print('| type | n | master us | MHz | W | mmq us | MHz | W | time ratio | time x clock ratio |')
+    print('|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|')
+    for (ty, n), v in t.items():
+        cm, cq = clock.get(('master', (ty, n))), clock.get(('mmq', (ty, n)))
+        if not cm or not cq or 'mmq' not in v:
+            continue
+        print('| %s | %d | %.0f | %.0f | %.1f | %.0f | %.0f | %.1f | %.2f | %.2f |' % (
+            ty, n, v['master'], cm[0], cm[1], v['mmq'], cq[0], cq[1], v['master'] / v['mmq'], v['master'] * cm[0] / (v['mmq'] * cq[0])))
+```
+
+### bench/perf6tab.py
+
+```python
+#!/usr/bin/env python3
+"""Tables from perf6.sh output.
+
+Usage: perf6tab.py perf6.out
+
+Part A: MUL_MAT with 5 columns, mean of the rounds for base, pr and t5, with the ratios base/pr
+and base/t5 and the largest spread between rounds.
+Part B and C: the same source built by nvcc 12.0 and nvcc 12.9, time ratio 12.0 / 12.9 for each
+case (above 1: the 12.9 build is faster), one row per type.
+"""
+import collections
+import re
+import sys
+
+A = collections.defaultdict(list)
+B = collections.OrderedDict()
+C = collections.OrderedDict()
+for line in open(sys.argv[1]):
+    f = line.split()
+    if len(f) != 6 or f[0] != 'perf6':
+        continue
+    try:
+        us = float(f[5])
+    except ValueError:
+        continue
+    part, build, group, case = f[1], f[2], f[3], f[4]
+    ty = re.search(r'type_a=([^,]+)', case).group(1)
+    if part == 'A':
+        A[(ty, build)].append(us)
+    elif part == 'B':
+        m = re.match(r'MUL_MAT_ID\(type_a=[^,]+,n_mats=(\d+),n_used=(\d+),m=(\d+),n=(\d+),k=(\d+)\)', case)
+        col = group if not m else 'id %s/%s %sx%s' % (m.group(2), m.group(1), m.group(3), m.group(5))
+        B.setdefault(ty, collections.OrderedDict()).setdefault(col, {})[build] = us
+    elif part == 'C':
+        m = re.match(r'MUL_MAT_ID\(type_a=[^,]+,n_mats=(\d+),n_used=(\d+),m=(\d+),n=(\d+),k=(\d+)\)', case)
+        col = '%s %s/%s n=%s' % (group, m.group(2), m.group(1), m.group(4))
+        C.setdefault(ty, collections.OrderedDict()).setdefault(col, {})[build] = us
+
+if A:
+    print('### Part A: 5 columns, us per call\n')
+    print('| type | base | pr | t5 | base / pr | base / t5 | max spread |')
+    print('|---|---:|---:|---:|---:|---:|---:|')
+    for ty in collections.OrderedDict((k[0], 1) for k in A):
+        mean = {b: sum(A[(ty, b)]) / len(A[(ty, b)]) for b in ('base', 'pr', 't5') if A[(ty, b)]}
+        spread = max((max(A[(ty, b)]) - min(A[(ty, b)])) / min(A[(ty, b)]) for b in mean)
+        print('| %s | %.0f | %.0f | %.0f | %.3f | %.3f | %.1f%% |' % (
+            ty, mean['base'], mean['pr'], mean['t5'], mean['base'] / mean['pr'], mean['base'] / mean['t5'], 100 * spread))
+    print()
+
+def ratio_table(title, T, a, b):
+    if not T:
+        return
+    cols = list(collections.OrderedDict((c, 1) for v in T.values() for c in v))
+    print('### %s\n' % title)
+    print('| type | ' + ' | '.join(cols) + ' |')
+    print('|---|' + '---:|' * len(cols))
+    allr = []
+    for ty, v in T.items():
+        cells = []
+        for c in cols:
+            x = v.get(c, {})
+            if a in x and b in x:
+                r = x[a] / x[b]
+                allr.append(r)
+                cells.append('%.2f' % r)
+            else:
+                cells.append('')
+        print('| %s | %s |' % (ty, ' | '.join(cells)))
+    if allr:
+        allr.sort()
+        print('\n%d cases, min %.2f, median %.2f, max %.2f\n' % (len(allr), allr[0], allr[len(allr) // 2], allr[-1]))
+
+ratio_table('Part B: MMVQ, time with nvcc 12.0 / time with nvcc 12.9', B, 'c120', 'c129')
+ratio_table('Part C: MoE paths, time with nvcc 12.0 / time with nvcc 12.9', C, 'm120', 'm129')
+```
+
+### bench/nsysexcl.py
+
+```python
+#!/usr/bin/env python3
+"""Kernel time per kernel name from an nsys sqlite export, without double counting.
+
+usage: nsysexcl.py FILE.sqlite TOKENS [ROWS]
+CUPTI can report the start of a kernel as the time it was queued. Kernels of one device run one
+after another here (one stream per device), so the start of each kernel is clipped to the end of
+the previous kernel on the same device. Times are printed per token, summed over the devices.
+"""
+import collections
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1])
+ntok = float(sys.argv[2])
+rows = int(sys.argv[3]) if len(sys.argv) > 3 else 12
+cur = db.cursor()
+names = dict(cur.execute("select id, value from StringIds"))
+bydev = collections.defaultdict(list)
+for d, s, e, n in cur.execute("select deviceId, start, end, shortName from CUPTI_ACTIVITY_KIND_KERNEL"):
+    bydev[d].append((e, s, names.get(n, str(n))))
+t0 = min(s for v in bydev.values() for _, s, _ in v)
+t1 = max(e for v in bydev.values() for e, _, _ in v)
+kern = collections.defaultdict(lambda: [0.0, 0, 0.0])
+busy = {}
+for d, v in bydev.items():
+    v.sort()
+    prev = 0
+    b = 0.0
+    for e, s, n in v:
+        ex = (e - max(s, prev)) / 1e6
+        prev = e
+        k = kern[n]
+        k[0] += ex
+        k[1] += 1
+        k[2] += (e - s) / 1e6
+        b += ex
+    busy[d] = b
+print("window %.0f ms, %.2f ms per token" % ((t1 - t0) / 1e6, (t1 - t0) / 1e6 / ntok))
+print("GPU busy per token: %.2f ms  " % (sum(busy.values()) / ntok) + "  ".join("gpu%d %.2f" % (d, b / ntok) for d, b in sorted(busy.items())))
+print("| kernel | ms per token | calls | ms per call | queued+run ms per call |")
+print("|---|---:|---:|---:|---:|")
+for n, (ms, c, raw) in sorted(kern.items(), key=lambda x: -x[1][0])[:rows]:
+    print("| %s | %.3f | %d | %.2f | %.2f |" % (n[:48], ms / ntok, c, ms / c, raw / c))
+```
