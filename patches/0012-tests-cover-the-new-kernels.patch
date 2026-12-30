@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Wed, 30 Dec 2026 17:19:54 +0100
+Subject: [PATCH] tests: cover the new kernels
+
+Add indexer batches of 2 to 7 tokens. TBO_MM and TBO_MMID define
+performance cases for MUL_MAT and MUL_MAT_ID.
+---
+ tests/test-backend-ops/attention.cpp | 15 ++++++++
+ tests/test-backend-ops/gemm.cpp      | 51 ++++++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+)
+
+diff --git a/tests/test-backend-ops/attention.cpp b/tests/test-backend-ops/attention.cpp
+index cba8882..e313b93 100644
+--- a/tests/test-backend-ops/attention.cpp
++++ b/tests/test-backend-ops/attention.cpp
+@@ -2138,6 +2138,14 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
+     }
+     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
++
++    // batches below the token tile with F16 keys, the path of the key kernel
++    for (int64_t bs : {2, 3, 4, 7}) {
++        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, bs, 1, 1, GGML_TYPE_F16));
++        test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, bs, 2, 2, GGML_TYPE_F16));
++        test_cases.emplace_back(new test_lightning_indexer(128, 4, 4097, bs, 2, 1, GGML_TYPE_F16));
++        test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, bs, 2, 1, GGML_TYPE_F16, 16));
++    }
+ }
+ #ifdef _MSC_VER
+ #pragma optimize("", on)
+@@ -2374,6 +2382,13 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
+         }
+     }
+ 
++    // batches below the token tile at generation depth
++    for (int kv : { 65536, 232000 }) {
++        for (int bs : { 1, 2, 3, 4, 6, 7 }) {
++            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, GGML_TYPE_F16));
++        }
++    }
++
+     for (int kv : { 512, 2048, 4096, 8192, 16384, 26112 }) {
+         for (int bs : { 1, 512, 1024 }) {
+             for (ggml_type type_K : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 86e54f7..6cd016d 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -3,6 +3,8 @@
+ #include <algorithm>
+ #include <cstring>
+ #include <random>
++#include <string>
++#include <cstdlib>
+ #include <utility>
+ 
+ 
+@@ -2009,6 +2011,55 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+ #endif
+ 
+ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
++    // experiment: perf cases from the environment replace the built-in list
++    //   TBO_MM   = type:m:k[:n],...            MUL_MAT, weights of m rows and k columns, n columns of src1
++    //   TBO_MMID = type:n_mats:n_used:m:k[:n],...  MUL_MAT_ID for n tokens
++    {
++        const auto type_from_name = [](const std::string & name) {
++            for (int i = 0; i < GGML_TYPE_COUNT; i++) {
++                const char * tn = ggml_type_name((ggml_type) i);
++                if (tn != nullptr && name == tn) {
++                    return (ggml_type) i;
++                }
++            }
++            GGML_ABORT("unknown type name");
++        };
++        const auto split = [](const std::string & str, char sep) {
++            std::vector<std::string> out;
++            size_t pos = 0;
++            while (true) {
++                const size_t next = str.find(sep, pos);
++                out.push_back(str.substr(pos, next == std::string::npos ? next : next - pos));
++                if (next == std::string::npos) {
++                    break;
++                }
++                pos = next + 1;
++            }
++            return out;
++        };
++        const char * env_mm   = getenv("TBO_MM");
++        const char * env_mmid = getenv("TBO_MMID");
++        if (env_mm != nullptr && env_mm[0] != 0) {
++            for (const std::string & item : split(env_mm, ',')) {
++                const std::vector<std::string> f = split(item, ':');
++                GGML_ASSERT(f.size() >= 3);
++                const int64_t n = f.size() > 3 ? std::stoll(f[3]) : 1;
++                test_cases.emplace_back(new test_mul_mat(type_from_name(f[0]), GGML_TYPE_F32, std::stoll(f[1]), n, std::stoll(f[2]), {1, 1}, {1, 1}));
++            }
++        }
++        if (env_mmid != nullptr && env_mmid[0] != 0) {
++            for (const std::string & item : split(env_mmid, ',')) {
++                const std::vector<std::string> f = split(item, ':');
++                GGML_ASSERT(f.size() >= 5);
++                const int64_t n = f.size() > 5 ? std::stoll(f[5]) : 1;
++                test_cases.emplace_back(new test_mul_mat_id(type_from_name(f[0]), GGML_TYPE_F32, std::stoi(f[1]), std::stoi(f[2]), false, std::stoll(f[3]), n, std::stoll(f[4])));
++            }
++        }
++        if (env_mm != nullptr || env_mmid != nullptr) {
++            return;
++        }
++    }
++
+     // NemoChonk hyper-connection shapes: n = n_embd (3072) x n_tokens (1 = decode, 512 = one prefill ubatch)
+     for (int64_t n : {3072, 3072*512}) {
+         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1})); // read

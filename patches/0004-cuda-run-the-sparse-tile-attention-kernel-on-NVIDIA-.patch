@@ -1,0 +1,138 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Wed, 30 Dec 2026 17:19:53 +0100
+Subject: [PATCH] cuda: run the sparse tile attention kernel on NVIDIA GPUs
+
+The sparse variant was compiled for HIP only. An NVIDIA GPU without
+tensor cores walked the whole cache under a top-k mask.
+GGML_CUDA_FATTN_TILE_SPARSE_RATIO=N selects the sparse kernel when the
+cache holds N times more keys than the mask leaves visible.
+
+The Q heads of one K/V head share a block for every head ratio. Ratios
+of 3, 5 and 7 are padded to the next block width.
+---
+ ggml/src/ggml-cuda/fattn-tile.cuh | 39 ++++++++++++++++++++++++++-----
+ ggml/src/ggml-cuda/fattn.cu       | 26 +++++++++++++++++++++
+ 2 files changed, 59 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fattn-tile.cuh b/ggml/src/ggml-cuda/fattn-tile.cuh
+index 4358ddc..7843a54 100644
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -440,9 +440,18 @@ static constexpr bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
+            ggml_cuda_fattn_tile_get_config_amd_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
+            ggml_cuda_fattn_tile_get_config_amd_rdna_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
+ }
++#else
++// NVIDIA cards without tensor cores run every batch on the tile kernel. The sparse variant is
++// compiled for the head size of the models with top-k attention (256) only, to bound the build time.
++static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_tile_may_use_sparse(
++        const ggml_type type_K, const ggml_type type_V, const int DKQ, const int DV, const int ncols2, const bool use_logit_softcap) {
++    return type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16 && DKQ == 256 && DV == 256 && ncols2 > 1 && !use_logit_softcap &&
++           ggml_cuda_fattn_tile_get_config_nvidia_fp16_impl(type_K, type_V, DKQ, DV, ncols2) != 0 &&
++           ggml_cuda_fattn_tile_get_config_nvidia_fp32_impl(type_K, type_V, DKQ, DV, ncols2) != 0;
++}
++#endif // GGML_USE_HIP
+ 
+ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV);
+-#endif // GGML_USE_HIP
+ 
+ // Function that performs a single iteration in for the KQ matrix multiplication:
+ template <int warp_size, int nwarps, int ncols1, int ncols2, int DKQ, int nbatch_fa, int nbatch_K,
+@@ -811,12 +820,23 @@ static __global__ void flash_attn_tile(
+ 
+     // Skip unused kernel variants for faster compilation:
+ 
+-#if !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
++#if defined(GGML_USE_HIP) && !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
+     if constexpr (use_sparse) {
+         NO_DEVICE_CODE;
+         return;
+     }
+-#endif // !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
++#endif // defined(GGML_USE_HIP) && !defined(GCN) && !defined(CDNA) && !defined(RDNA2) && !defined(RDNA3) && !defined(RDNA4)
++#if !defined(GGML_USE_HIP)
++    // cards with tensor cores take the MMA kernel for sparse attention
++#ifdef TURING_MMA_AVAILABLE
++    if constexpr (use_sparse) {
++#else
++    if constexpr (use_sparse && !ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
++#endif // TURING_MMA_AVAILABLE
++        NO_DEVICE_CODE;
++        return;
++    }
++#endif // !defined(GGML_USE_HIP)
+ 
+     static_assert(!use_sparse || (ncols1 == 1 && !bias_indexed && !use_kv_rows), "bad sparse configuration");
+ 
+@@ -1195,7 +1215,6 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+ 
+     constexpr size_t nbytes_shared = 0;
+ 
+-#ifdef GGML_USE_HIP
+     if constexpr (!bias_indexed && !use_kv_rows && ggml_cuda_flash_attn_ext_tile_may_use_sparse(type_K, type_V, DKQ, DV, ncols2, use_logit_softcap)) {
+         if (ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV)) {
+             const int nwarps = ggml_cuda_fattn_tile_get_nthreads(type_K, type_V, DKQ, DV, ncols2, cc) / warp_size;
+@@ -1207,6 +1226,7 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
+         }
+     }
+ 
++#ifdef GGML_USE_HIP
+     // Limit indexed bias tile widths to avoid spilling registers on AMD.
+     // TODO: select the tile width in one function.
+     constexpr int max_cols = !bias_indexed ? 64 : DKQ == 64 ? 32 : use_kv_rows ? 16 : 8;
+@@ -1301,8 +1321,15 @@ static void launch_fattn_tile_switch_ncols2(ggml_backend_cuda_context & ctx, ggm
+ 
+     // On NVIDIA (Pascal and older) the GQA optimizations seem to be detrimental in some cases.
+     // However, for DKQ == 576, DV == 512 only the kernel variant with GQA optimizations is implemented.
+-    const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+-    const int gqa_limit = nvidia && gqa_ratio <= 4 && DV <= 256 ? 16 : INT_MAX;
++    const int  cc     = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    const bool nvidia = GGML_CUDA_CC_IS_NVIDIA(cc);
++#ifdef GGML_USE_HIP
++    const bool sparse = false;
++#else
++    // the sparse variant exists only with the GQA optimization, so the limit below does not apply to it
++    const bool sparse = DKQ == 256 && DV == 256 && ggml_cuda_flash_attn_ext_tile_shall_use_sparse(cc, dst, DKQ, DV);
++#endif // GGML_USE_HIP
++    const int gqa_limit = nvidia && gqa_ratio <= 4 && DV <= 256 && !sparse ? 16 : INT_MAX;
+     // a mask with a head dimension is not shared by the Q heads of a K/V head
+     const bool use_gqa_opt = mask && mask->ne[2] == 1 && max_bias == 0.0f && Q->ne[1] <= gqa_limit && K->ne[1] % FATTN_KQ_STRIDE == 0;
+ 
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 2460f38..cac649e 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -446,6 +446,32 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
+ 
+     return false;
+ }
++#else
++// NVIDIA cards without tensor cores. The sparse tile kernel runs one query per block over the
++// n_kv_max rows that the mask leaves visible, the dense one runs up to 32 columns per block over all rows.
++// GGML_CUDA_FATTN_TILE_SPARSE_RATIO is the smallest n_kv/n_kv_max that selects the sparse kernel, 0 turns it off.
++bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_tensor * dst, const int DKQ, const int DV) {
++    GGML_UNUSED_VARS(DKQ, DV);
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++
++    const int n_kv_max = ggml_get_op_params_i32(dst, 4);
++    const int64_t n_kv = K->ne[1];
++
++    float max_bias = 0.0f;
++    float logit_softcap = 0.0f;
++    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
++
++    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || turing_mma_available(cc) || !mask || mask->ne[0] != n_kv || mask->ne[1] < Q->ne[1] ||
++        mask->ne[2] != 1 || dst->src[5] || n_kv_max <= 0 || max_bias != 0.0f || logit_softcap != 0.0f) {
++        return false;
++    }
++
++    static const int ratio = getenv("GGML_CUDA_FATTN_TILE_SPARSE_RATIO") ? atoi(getenv("GGML_CUDA_FATTN_TILE_SPARSE_RATIO")) : 0;
++    return ratio > 0 && n_kv >= int64_t(ratio)*n_kv_max;
++}
+ #endif // GGML_USE_HIP
+ 
+ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_tensor * dst, const int ncols1, const int ncols2) {

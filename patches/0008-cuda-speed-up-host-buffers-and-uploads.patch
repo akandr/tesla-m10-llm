@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Wed, 30 Dec 2026 17:19:53 +0100
+Subject: [PATCH] cuda: speed up host buffers and uploads
+
+GGML_CUDA_HOST_MMAP=N takes pinned buffers from an anonymous mapping that
+N threads fault in. 48 GiB take 7.2 s, cudaMallocHost needs 16.2 s.
+Direct reads go straight into the destination buffer.
+
+Uploads use a stream of their own and run next to the kernels.
+GGML_CUDA_GRAPH_FORCE=1 keeps CUDA graphs on GPUs older than Volta.
+---
+ ggml/src/ggml-cuda/common-context.cuh |   5 +
+ ggml/src/ggml-cuda/ggml-cuda.cu       | 162 +++++++++++++++++++++++++-
+ src/llama-mmap.cpp                    |  55 +++++++++
+ 3 files changed, 216 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 1ebd9b6..03de2a8 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -186,6 +186,11 @@ struct ggml_backend_cuda_context {
+     std::string name;
+     cudaEvent_t copy_event = nullptr;
+ 
++    // uploads next to the computation (ggml_backend_i::upload_begin)
++    cudaStream_t upload_stream    = nullptr;
++    cudaEvent_t  upload_events[4] = {};
++    bool         uploading        = false;
++
+     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index e5824b5..1961647 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -176,12 +176,94 @@ static bool ggml_cuda_pinned_memory_disabled() {
+     return disabled;
+ }
+ 
++#ifdef __linux__
++// GGML_CUDA_HOST_MMAP=N: a pinned buffer of 64 MiB or more is an anonymous mapping that N threads fault in, with huge
++// pages where the kernel has them, registered with CUDA afterwards. cudaMallocHost faults its pages in one by one on
++// one thread.
++static int ggml_cuda_host_mmap_threads() {
++    static const int n_threads = ggml_cuda_env_int("GGML_CUDA_HOST_MMAP", 0);
++    return n_threads;
++}
++
++static std::mutex & ggml_cuda_host_mmap_mutex() {
++    static std::mutex * mutex = new std::mutex;
++    return *mutex;
++}
++
++static std::unordered_map<void *, size_t> & ggml_cuda_host_mmap_sizes() {
++    static auto * sizes = new std::unordered_map<void *, size_t>;
++    return *sizes;
++}
++
++static void * ggml_cuda_host_mmap(size_t size, int n_threads) {
++    const size_t huge = (size_t) 2 << 20;
++    const size_t len  = GGML_PAD(size, huge);
++
++    // one huge page more, so that the buffer can start on a huge page boundary
++    char * raw = (char *) mmap(nullptr, len + huge, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (raw == MAP_FAILED) {
++        return nullptr;
++    }
++    char * ptr = (char *) GGML_PAD((uintptr_t) raw, huge);
++    if (ptr > raw) {
++        munmap(raw, ptr - raw);
++    }
++    if (ptr + len < raw + len + huge) {
++        munmap(ptr + len, raw + len + huge - (ptr + len));
++    }
++    (void) madvise(ptr, len, MADV_HUGEPAGE);
++
++    std::vector<std::thread> workers;
++    const size_t n_huge = len / huge;
++    for (int i = 0; i < n_threads; i++) {
++        char * begin = ptr + (n_huge* i     /n_threads)*huge;
++        char * end   = ptr + (n_huge*(i + 1)/n_threads)*huge;
++        workers.emplace_back([begin, end]() {
++            if (begin == end) {
++                return;
++            }
++#ifdef MADV_POPULATE_WRITE
++            if (madvise(begin, end - begin, MADV_POPULATE_WRITE) == 0) {
++                return;
++            }
++#endif
++            for (char * p = begin; p < end; p += 4096) {
++                *(volatile char *) p = 0;
++            }
++        });
++    }
++    for (auto & worker : workers) {
++        worker.join();
++    }
++
++    cudaError_t err = cudaHostRegister(ptr, len, cudaHostRegisterPortable);
++    if (err != cudaSuccess) {
++        (void) cudaGetLastError();
++        GGML_LOG_DEBUG("%s: failed to register %.2f MiB of host memory: %s\n", __func__, len / 1024.0 / 1024.0, cudaGetErrorString(err));
++        munmap(ptr, len);
++        return nullptr;
++    }
++
++    std::lock_guard<std::mutex> lock(ggml_cuda_host_mmap_mutex());
++    ggml_cuda_host_mmap_sizes()[ptr] = len;
++    return ptr;
++}
++#endif // __linux__
++
+ static void * ggml_cuda_host_malloc(size_t size) {
+     if (ggml_cuda_pinned_memory_disabled()) {
+         return nullptr;
+     }
+ 
+     void * ptr = nullptr;
++#ifdef __linux__
++    if (ggml_cuda_host_mmap_threads() > 0 && size >= ((size_t) 64 << 20)) {
++        ptr = ggml_cuda_host_mmap(size, ggml_cuda_host_mmap_threads());
++        if (ptr != nullptr) {
++            return ptr;
++        }
++    }
++#endif
+     cudaError_t err = cudaMallocHost((void **) &ptr, size);
+     if (err != cudaSuccess) {
+         // clear the error
+@@ -194,6 +276,26 @@ static void * ggml_cuda_host_malloc(size_t size) {
+     return ptr;
+ }
+ 
++static void ggml_cuda_host_free(void * ptr) {
++#ifdef __linux__
++    size_t len = 0;
++    {
++        std::lock_guard<std::mutex> lock(ggml_cuda_host_mmap_mutex());
++        auto it = ggml_cuda_host_mmap_sizes().find(ptr);
++        if (it != ggml_cuda_host_mmap_sizes().end()) {
++            len = it->second;
++            ggml_cuda_host_mmap_sizes().erase(it);
++        }
++    }
++    if (len > 0) {
++        CUDA_CHECK(cudaHostUnregister(ptr));
++        munmap(ptr, len);
++        return;
++    }
++#endif
++    CUDA_CHECK(cudaFreeHost(ptr));
++}
++
+ static bool ggml_cuda_register_host_enabled() {
+ #if defined(_WIN32) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+     const int def = 1;
+@@ -1037,6 +1139,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+     if (copy_event != nullptr) {
+         CUDA_CHECK(cudaEventDestroy(copy_event));
+     }
++    for (cudaEvent_t event : upload_events) {
++        if (event != nullptr) {
++            CUDA_CHECK(cudaEventDestroy(event));
++        }
++    }
++    if (upload_stream != nullptr) {
++        CUDA_CHECK(cudaStreamDestroy(upload_stream));
++    }
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
+             if (streams[i][j] != nullptr) {
+@@ -1177,7 +1287,7 @@ struct ggml_backend_cuda_buffer_context {
+     ~ggml_backend_cuda_buffer_context() {
+ #ifdef GGML_USE_HIP
+         if (staged_host_buf != nullptr) {
+-            CUDA_CHECK(cudaFreeHost(staged_host_buf));
++            ggml_cuda_host_free(staged_host_buf);
+         }
+         if (staged_stream != nullptr) {
+             CUDA_CHECK(cudaStreamDestroy(staged_stream));
+@@ -1678,7 +1788,7 @@ static bool ggml_backend_cuda_comm_allreduce_internal(
+     GGML_ASSERT(comm_ctx->ar_pipeline != nullptr);
+ 
+     const size_t n_backends = comm_ctx->backends.size();
+-    GGML_ASSERT(n_backends == 2);
++    GGML_ASSERT(n_backends >= 2);
+     GGML_ASSERT(tensors[0] != nullptr);
+ 
+     const int64_t   ne   = ggml_nelements(tensors[0]);
+@@ -2001,7 +2111,7 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
+ }
+ 
+ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+-    CUDA_CHECK(cudaFreeHost(buffer->context));
++    ggml_cuda_host_free(buffer->context);
+ }
+ 
+ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+@@ -2434,13 +2544,48 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+     delete backend;
+ }
+ 
++// the writes between upload_begin and upload_end use a second stream, so they run next to the kernels of the
++// compute stream. The copy engine and the kernels of a device work at the same time.
++static cudaStream_t ggml_cuda_set_tensor_stream(ggml_backend_cuda_context * cuda_ctx) {
++    return cuda_ctx->uploading ? cuda_ctx->upload_stream : cuda_ctx->stream();
++}
++
++static_assert(sizeof(ggml_backend_cuda_context::upload_events)/sizeof(cudaEvent_t) == GGML_BACKEND_UPLOAD_SLOTS, "upload slots");
++
++static bool ggml_backend_cuda_upload_begin(ggml_backend_t backend) {
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    if (cuda_ctx->upload_stream == nullptr) {
++        ggml_cuda_set_device(cuda_ctx->device);
++        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->upload_stream, cudaStreamNonBlocking));
++    }
++    cuda_ctx->uploading = true;
++    return true;
++}
++
++static void ggml_backend_cuda_upload_end(ggml_backend_t backend, int slot) {
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    GGML_ASSERT(cuda_ctx->uploading && slot >= 0 && slot < GGML_BACKEND_UPLOAD_SLOTS);
++    if (cuda_ctx->upload_events[slot] == nullptr) {
++        ggml_cuda_set_device(cuda_ctx->device);
++        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->upload_events[slot], cudaEventDisableTiming));
++    }
++    CUDA_CHECK(cudaEventRecord(cuda_ctx->upload_events[slot], cuda_ctx->upload_stream));
++    cuda_ctx->uploading = false;
++}
++
++static void ggml_backend_cuda_upload_wait(ggml_backend_t backend, int slot) {
++    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
++    GGML_ASSERT(slot >= 0 && slot < GGML_BACKEND_UPLOAD_SLOTS && cuda_ctx->upload_events[slot] != nullptr);
++    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->upload_events[slot], 0));
++}
++
+ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+ 
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
+-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, ggml_cuda_set_tensor_stream(cuda_ctx)));
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+@@ -2460,7 +2605,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
+     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+ 
+     CUDA_CHECK(cudaMemcpy2DAsync(
+-        (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
++        (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, ggml_cuda_set_tensor_stream(cuda_ctx)));
+ }
+ 
+ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
+@@ -2987,7 +3132,9 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
+     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+ 
+     if (graph->instances.empty()) {
+-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
++        // GGML_CUDA_GRAPH_FORCE=1 keeps CUDA graphs on GPUs older than Volta, to measure them there
++        static const bool force = ggml_cuda_env_flag("GGML_CUDA_GRAPH_FORCE");
++        if (!force && ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_VOLTA) {
+             if (!graph->disable_due_to_gpu_arch && ggml_cuda_graph_debug_enabled()) {
+                 GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+             }
+@@ -3383,6 +3530,9 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
+     /* .event_record            = */ ggml_backend_cuda_event_record,
+     /* .event_wait              = */ ggml_backend_cuda_event_wait,
+     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize_mmvq_groups,
++    /* .upload_begin            = */ ggml_backend_cuda_upload_begin,
++    /* .upload_end              = */ ggml_backend_cuda_upload_end,
++    /* .upload_wait             = */ ggml_backend_cuda_upload_wait,
+ };
+ 
+ static ggml_guid_t ggml_backend_cuda_guid() {
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 5f158b6..d8a678e 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -427,6 +427,18 @@ struct llama_file::impl {
+             size = file_stats.st_size;
+             alignment = file_stats.st_blksize;
+ 
++#ifdef STATX_DIOALIGN
++            // the address alignment that direct I/O needs can be far below the block size (4 bytes on NVMe)
++            // LLAMA_DIO_BOUNCE=1 keeps every direct read on the bounce buffer
++            struct statx stx{};
++            if (getenv("LLAMA_DIO_BOUNCE") == nullptr &&
++                    statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &stx) == 0 && (stx.stx_mask & STATX_DIOALIGN) != 0 &&
++                    stx.stx_dio_mem_align != 0 && (stx.stx_dio_mem_align & (stx.stx_dio_mem_align - 1)) == 0 &&
++                    stx.stx_dio_offset_align != 0 && alignment % stx.stx_dio_offset_align == 0) {
++                dio_mem_align = stx.stx_dio_mem_align;
++            }
++#endif
++
+             off_t ret = lseek(fd, 0, SEEK_SET);
+             if (ret == -1) {
+                 throw std::runtime_error(format("seek error: %s", strerror(errno)));
+@@ -538,6 +550,48 @@ struct llama_file::impl {
+     }
+ 
+     void read_aligned_chunk(void * dest, size_t len) {
++        const size_t offset = tell();
++
++        // the block-aligned middle of the range goes straight into the destination when the device accepts its address,
++        // so that only the unaligned ends are copied through the bounce buffer
++        const size_t head = (alignment - offset % alignment) % alignment;
++        if (dio_mem_align != 0 && len >= head + alignment) {
++            const size_t mid     = (len - head) & ~(alignment - 1);
++            char *       mid_dst = reinterpret_cast<char *>(dest) + head;
++            if ((reinterpret_cast<uintptr_t>(mid_dst) & (dio_mem_align - 1)) == 0 && read_direct(mid_dst, mid, offset + head)) {
++                if (head > 0) {
++                    seek(offset, SEEK_SET);
++                    read_bounced(dest, head);
++                }
++                if (head + mid < len) {
++                    seek(offset + head + mid, SEEK_SET);
++                    read_bounced(mid_dst + mid, len - head - mid);
++                }
++                seek(offset + len, SEEK_SET);
++                return;
++            }
++            seek(offset, SEEK_SET);
++        }
++        read_bounced(dest, len);
++    }
++
++    // whole blocks at a block offset; false leaves the range to the bounce buffer
++    bool read_direct(char * dst, size_t len, size_t offset) {
++        size_t done = 0;
++        while (done < len) {
++            const ssize_t ret = pread(fd, dst + done, std::min<size_t>(len - done, (size_t) 1 << 30), offset + done);
++            if (ret == -1 && errno == EINTR) {
++                continue;
++            }
++            if (ret <= 0 || ((size_t) ret & (alignment - 1)) != 0) {
++                return false;
++            }
++            done += (size_t) ret;
++        }
++        return true;
++    }
++
++    void read_bounced(void * dest, size_t len) {
+         size_t offset = tell();
+         off_t aligned_offset = offset & ~(alignment - 1);
+         off_t offset_from_alignment = offset - aligned_offset;
+@@ -625,6 +679,7 @@ struct llama_file::impl {
+         }
+     }
+     int fd = -1;
++    size_t dio_mem_align = 0; // 0: not known, every direct read goes through the bounce buffer
+     std::string fname;
+ #endif
+ 
