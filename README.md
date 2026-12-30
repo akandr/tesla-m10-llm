@@ -23,7 +23,7 @@ NemoChonk Nano 95B-A7B is larger than the memory of the card. Over a conversatio
 | [Inkling 2 Mini 26B-A5B](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) UD-Q4_K_M | 32k | 5.1 | **12.3** | 6.8 GiB | 2 GiB |
 | [Laguna S 2.1 118B-A8B](https://huggingface.co/bartowski/Laguna-S-2.1-GGUF) Q4_K_M | 64k | 4.5 | **11.2** | 7.7 GiB | 56 GiB |
 
-Generation through `llama-server`, greedy, three coding prompts with 512 new tokens each, 53 W per GPU. Upstream is commit `e251ff1` with the fastest settings found. This repo runs Flint and Muse Glimmer from files rewritten with `tools/kq32.py` and `tools/kvdup.py`.
+Generation through `llama-server`, greedy, three coding prompts with 512 new tokens each, on a [Core i7-7700 with DDR4-2400](#hardware). Upstream is commit `e251ff1` with the fastest settings found. This repo runs Flint and Muse Glimmer from files rewritten with `tools/kq32.py` and `tools/kvdup.py`.
 
 [Best setup](#best-setup) | [Build](#build) | [Patches](#patches) | [Hardware](#hardware) | [Investigation](#investigation) | [Related work](#related-work) | [Files](#files)
 
@@ -101,9 +101,16 @@ LLAMA=build/bin MODELS=/path/to/gguf ../tesla-m10-llm/config/nemochonk-95b.sh --
 
 ## Hardware
 
-- Tesla M10, 4 × GM107, limit 53 W per GPU, PCIe 3.0 x16 through a switch on the card
-- Core i7-7700, 64 GB DDR4-2400
-- Ubuntu 24.04, driver 580, CUDA 12.9
+| Part | |
+|---|---|
+| GPU | Tesla M10, 4 × GM107, limit 53 W per GPU |
+| Motherboard | MSI B250M PRO-VDH, card in the PCIe 3.0 x16 slot |
+| CPU | Core i7-7700, 4 cores |
+| RAM | 4 × 16 GB DDR4-2400, two channels |
+| SSD | Kingston NV3 1 TB, NVMe |
+| Software | Ubuntu 24.04, driver 580, CUDA 12.9 |
+
+NemoChonk and Laguna compute part of their experts on the CPU. Their speed also depends on the memory of the host, 29.5 GB/s with 4 threads here.
 
 **Full power needs a 3000 rpm fan.** With a 120 mm fan of 2060 rpm in the printed duct the hottest GPU reached 90 °C after three minutes at 53 W, and only 30 W per GPU were stable. The duct now has a fan rated for 3000 rpm. With the front and side panels off it keeps the GPUs between 47 and 73 °C at 53 W each. With the front panel on, the hottest GPU has to go down to 47 W.
 
