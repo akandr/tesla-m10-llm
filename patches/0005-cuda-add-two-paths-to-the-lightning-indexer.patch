@@ -1,14 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:31 +0100
 Subject: [PATCH] cuda: add two paths to the lightning indexer
 
-GGML_CUDA_INDEXER_KEY=1 scores batches of 1 to 7 tokens with one thread
-per key. The key is read once for all tokens, and no warp reduction is
-needed. The scores equal those of the vector kernel bit by bit.
+The indexer scores every key of the cache for each batch and dominates
+generation at depth. One thread per key reads it once for all tokens of
+a small batch, a large batch takes one SGEMM per tile of keys.
 
-GGML_CUDA_INDEXER_GEMM=N computes batches of N tokens and more with one
-SGEMM per tile of keys.
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  ggml/src/ggml-cuda/lightning-indexer.cu | 246 ++++++++++++++++++++++++
  1 file changed, 246 insertions(+)

@@ -1,15 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:31 +0100
 Subject: [PATCH] cuda: reduce over more than two GPUs without NCCL
 
-NCCL 2.32 has no code for sm_50, and the built-in AllReduce needed Volta
-and two GPUs. Accept older GPUs, add a kernel for three and more GPUs
-through pinned host memory, and probe NCCL once at start.
+NCCL 2.32 has no code for sm_50, and the built-in AllReduce takes two
+GPUs from Volta on. The host adds large payloads, because every GPU
+would otherwise read those of all others over the shared link.
 
-GGML_CUDA_AR_HOST_SUM=N sums payloads of N bytes and more on the host.
-Each GPU then sends and receives one payload. With the kernel it reads
-the payloads of all other GPUs over the shared link.
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  ggml/src/ggml-cuda/allreduce.cu | 512 ++++++++++++++++++++++++++++++--
  ggml/src/ggml-cuda/ggml-cuda.cu |  61 +++-

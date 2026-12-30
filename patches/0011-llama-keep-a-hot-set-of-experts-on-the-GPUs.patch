@@ -1,22 +1,21 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:54 +0100
+Date: Wed, 30 Dec 2026 23:22:32 +0100
 Subject: [PATCH] llama: keep a hot set of experts on the GPUs
 
-LLAMA_MOE_HOT=file copies the listed experts to the GPUs, the host keeps
-all of them. A slot map per layer decides which side computes a selected
-expert. Both sides run at the same time and their results are added.
+A third of the experts receives three quarters of the calls. Their copies
+on the GPUs work in parallel with the CPU. The CPU computes the others
+from host memory.
 
-With LLAMA_MOE_HOT_ADAPT=N the set follows the text: after a batch a host
-expert replaces a copy when its decayed call count is higher by
-LLAMA_MOE_HOT_MARGIN. LLAMA_MOE_HOT_IDS_FIRST=N lets batches of N tokens
-compute the routing first, so that uploads start early.
+Assisted-by: Claude:claude-fable-5-2
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
- src/llama-context.cpp |  39 ++++++-
- src/llama-graph.cpp   | 126 +++++++++++++++++++++-
- src/llama-model.cpp   | 240 ++++++++++++++++++++++++++++++++++++++++++
- src/llama-model.h     |  25 +++++
- 4 files changed, 422 insertions(+), 8 deletions(-)
+ src/llama-context.cpp |  39 +++++-
+ src/llama-graph.cpp   | 121 ++++++++++++++++-
+ src/llama-model.cpp   | 292 ++++++++++++++++++++++++++++++++++++++++++
+ src/llama-model.h     |  26 ++++
+ 4 files changed, 471 insertions(+), 7 deletions(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index 53b40d6..d6529ad 100644
@@ -105,7 +104,7 @@ index 53b40d6..d6529ad 100644
          if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
              ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 867efea..17c1f62 100644
+index b77ba22..116d084 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -2007,16 +2007,24 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
@@ -161,19 +160,7 @@ index 867efea..17c1f62 100644
  ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * cur,
           ggml_tensor * gate_inp,
-@@ -2766,7 +2794,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
-         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
-         //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
-         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
--        const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
-+        // the rescaling keeps src1 inside the F16 range. Quantized experts on CUDA take src1 as Q8_1 (MMVQ, MMQ),
-+        // so nothing overflows without it. LLAMA_MOE_AMAX_SKIP asks for BF16 instead: 0.7 t/s on the Tesla M10.
-+        static const bool amax_off = getenv("LLAMA_MOE_AMAX_OFF") != nullptr;
-+        const bool use_amax = !amax_off && llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
- 
-         llm_graph_amax_src1 amax_src1 = { nullptr, nullptr };
- 
-@@ -2785,7 +2816,96 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2785,7 +2813,96 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          return experts;
      };
  
@@ -272,7 +259,7 @@ index 867efea..17c1f62 100644
          moe_cache->build_experts(*this, cache, cur, selected_experts,
                  [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 7ba3a35..999af4b 100644
+index 7ba3a35..9cc12d6 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
 @@ -32,6 +32,7 @@
@@ -283,10 +270,11 @@ index 7ba3a35..999af4b 100644
  #include <sstream>
  #include <stdexcept>
  #include <string>
-@@ -2484,10 +2485,249 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+@@ -2484,10 +2485,301 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
      }
  
      load_tensors_hadamard();
++    load_tensors_router_bf16();
 +    load_tensors_moe_hot();
  
      return true;
@@ -402,6 +390,57 @@ index 7ba3a35..999af4b 100644
 +        }
 +        file << '\n';
 +    }
++}
++
++// LLAMA_ROUTER_BF16=1: the F32 routers in host memory (-ot 'ffn_gate_inp[.]weight=CPU') are copied to the devices.
++// A router whose values are all BF16 numbers takes half the memory there and gives the same logits.
++void llama_model_base::load_tensors_router_bf16() {
++    const char * env = getenv("LLAMA_ROUTER_BF16");
++    if (env == nullptr || atoi(env) == 0) {
++        return;
++    }
++    size_t n_bf16 = 0;
++    size_t n_all  = 0;
++    for (auto & layer : layers) {
++        ggml_tensor * router = layer.ffn_gate_inp;
++        ggml_tensor * norm   = layer.ffn_norm ? layer.ffn_norm : layer.attn_norm;
++        if (router == nullptr || router->type != GGML_TYPE_F32 || router->buffer == nullptr || router->data == nullptr ||
++                !ggml_backend_buffer_is_host(router->buffer) || norm == nullptr || ggml_backend_buffer_is_host(norm->buffer)) {
++            continue;
++        }
++        const int64_t    n    = ggml_nelements(router);
++        const uint32_t * bits = (const uint32_t *) router->data;
++        const bool       bf16 = std::all_of(bits, bits + n, [](uint32_t v) { return (v & 0xffff) == 0; });
++
++        ggml_init_params params = {
++            /*.mem_size   =*/ ggml_tensor_overhead(),
++            /*.mem_buffer =*/ NULL,
++            /*.no_alloc   =*/ true,
++        };
++        ggml_context_ptr ctx { ggml_init(params) };
++        ggml_tensor * copy = ggml_new_tensor(ctx.get(), bf16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, GGML_MAX_DIMS, router->ne);
++        ggml_set_name(copy, router->name);
++        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(norm->buffer)) };
++        if (!buffer) {
++            throw std::runtime_error(format("LLAMA_ROUTER_BF16: unable to allocate %s", router->name));
++        }
++        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++        if (bf16) {
++            std::vector<ggml_bf16_t> data(n);
++            ggml_fp32_to_bf16_row((const float *) router->data, data.data(), n);
++            ggml_backend_tensor_set(copy, data.data(), 0, ggml_nbytes(copy));
++        } else {
++            ggml_backend_tensor_set(copy, router->data, 0, ggml_nbytes(copy));
++        }
++        layer.ffn_gate_inp = copy;
++
++        std::vector<ggml_backend_buffer_ptr> buffers;
++        buffers.emplace_back(std::move(buffer));
++        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
++        n_bf16 += bf16;
++        n_all  += 1;
++    }
++    LLAMA_LOG_INFO("%s: %zu routers copied to the devices, %zu of them as BF16\n", __func__, n_all, n_bf16);
 +}
 +
 +// LLAMA_MOE_HOT=file: lines "layer e e e ...". The listed experts of a layer whose experts are in host memory
@@ -534,7 +573,7 @@ index 7ba3a35..999af4b 100644
  void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
      uint32_t hadamard_version = 0;
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 39844ad..ab49197 100644
+index 39844ad..b091ecb 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
 @@ -836,6 +836,28 @@ struct llama_model {
@@ -566,12 +605,13 @@ index 39844ad..ab49197 100644
      llama_weight_scales w_scales;
  
      // see llama_model_set_attn_rot
-@@ -1189,6 +1211,9 @@ struct llama_model_base : public llama_model {
+@@ -1189,6 +1211,10 @@ struct llama_model_base : public llama_model {
      // helper: make the prism.hadamard rotation and sign tensors for the folded weights
      void load_tensors_hadamard();
  
 +    // helper: copy the experts listed in the file LLAMA_MOE_HOT to the devices
 +    void load_tensors_moe_hot();
++    void load_tensors_router_bf16();
 +
      // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
      void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

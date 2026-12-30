@@ -1,30 +1,28 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:31 +0100
 Subject: [PATCH] cuda: tune the matrix-vector kernels for Maxwell
 
-GPUs of compute capability 5.x ran the generic launch shape: 4 warps
-and one matrix row per block. One warp with 4 rows reads the weights
-at 64 GB/s where the generic shape reached 40 GB/s. The project
-duncandoestech/nvidia-tesla-m10-llm published this shape earlier.
+The generic launch shape, 4 warps for one matrix row, reads the weights
+at 40 GB/s on compute capability 5.x. One warp with 4 rows reaches
+64 GB/s, a shape first published by Escher2112 and duncandoestech. Most
+of the remaining time went to 64 bit address arithmetic and to loads of
+8 and 16 bits.
 
-The kernel loop computes row addresses before the loop and multiplies
-sums and scales of the K-quants with 16 bit operands. Maxwell builds a
-32 bit product from three instructions and a 64 bit one from six.
-
-Q2_0 works on bit planes with AND and POPC, Q4_K reads four words per
-call, NVFP4 assembles its scale from the code bits, MXFP4 experts take
-4 rows per block, and get_rows packs short rows into full blocks.
+Assisted-by: Claude:claude-fable-5-2
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  ggml/src/ggml-cuda/common-float.cuh |  11 +-
  ggml/src/ggml-cuda/common.cuh       |   1 +
- ggml/src/ggml-cuda/getrows.cu       |  79 ++++++++++
- ggml/src/ggml-cuda/mmvq.cu          | 220 ++++++++++++++++++++++++++--
- ggml/src/ggml-cuda/q8-planes.cuh    |  82 +++++++++++
- ggml/src/ggml-cuda/quantize.cu      |  83 +++++++++++
+ ggml/src/ggml-cuda/getrows.cu       |  79 +++++++
+ ggml/src/ggml-cuda/mmvf.cu          |  79 +++++++
+ ggml/src/ggml-cuda/mmvq.cu          | 343 ++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/q8-planes.cuh    |  82 +++++++
+ ggml/src/ggml-cuda/quantize.cu      |  83 +++++++
  ggml/src/ggml-cuda/quantize.cuh     |   6 +
- ggml/src/ggml-cuda/vecdotq.cuh      |  86 ++++++++++-
- 8 files changed, 545 insertions(+), 23 deletions(-)
+ ggml/src/ggml-cuda/vecdotq.cuh      |  86 ++++++-
+ 9 files changed, 745 insertions(+), 25 deletions(-)
  create mode 100644 ggml/src/ggml-cuda/q8-planes.cuh
 
 diff --git a/ggml/src/ggml-cuda/common-float.cuh b/ggml/src/ggml-cuda/common-float.cuh
@@ -168,8 +166,105 @@ index 9a7d7a9..55f4c1c 100644
      const int block_num_y = (ne00 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE;
      const dim3 block_nums(ne10, MIN(block_num_y, UINT16_MAX), MIN(ne11*ne12, UINT16_MAX));
  
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index ba28005..f3ddb7f 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -544,6 +544,69 @@ static __global__ void mul_mat_vec_f_bf16_warp_rows(
+     }
+     dst[row] = value;
+ }
++
++static __device__ __forceinline__ float4 mul_mat_vec_f_load4(const float * x) {
++    return *(const float4 *) x;
++}
++
++static __device__ __forceinline__ float4 mul_mat_vec_f_load4(const nv_bfloat16 * x) {
++    const uint2 v = *(const uint2 *) x;
++    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
++                       __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
++}
++
++// One warp computes rows_per_block rows, so the rows share the loads of y and no reduction goes through shared memory.
++// Maxwell caches global loads in the texture cache only when they are read-only and gains most from wide loads:
++// 3072 x 512 BF16 weights and 2 columns take 49 us on GM107, mul_mat_vec_f takes 73 us.
++template <typename T, int ncols_dst, int rows_per_block>
++static __global__ void mul_mat_vec_f_rows(
++        const T * x_ptr, const float * y_ptr, float * dst_ptr,
++        const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst) {
++    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
++
++    const T     * GGML_CUDA_RESTRICT x   = x_ptr;
++    const float * GGML_CUDA_RESTRICT y   = y_ptr;
++    float       * GGML_CUDA_RESTRICT dst = dst_ptr;
++
++    const int lane = threadIdx.x;
++    const int row0 = blockIdx.x*rows_per_block;
++    x += int64_t(row0)*stride_row;
++
++    float sum[ncols_dst][rows_per_block] = {{0.0f}};
++    for (int col = 4*lane; col < ncols; col += 4*warp_size) {
++        float4 tmpy[ncols_dst];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            tmpy[j] = mul_mat_vec_f_load4(y + j*stride_col_y + col);
++        }
++#pragma unroll
++        for (int i = 0; i < rows_per_block; ++i) {
++            const float4 tmpx = mul_mat_vec_f_load4(x + int64_t(i)*stride_row + col);
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                ggml_cuda_mad(sum[j][i], tmpx.x, tmpy[j].x);
++                ggml_cuda_mad(sum[j][i], tmpx.y, tmpy[j].y);
++                ggml_cuda_mad(sum[j][i], tmpx.z, tmpy[j].z);
++                ggml_cuda_mad(sum[j][i], tmpx.w, tmpy[j].w);
++            }
++        }
++    }
++
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        float value = 0.0f;
++#pragma unroll
++        for (int i = 0; i < rows_per_block; ++i) {
++            const float sum_row = warp_reduce_sum<warp_size>(sum[j][i]);
++            if (lane == i) { // an index known at compile time keeps the sums in registers
++                value = sum_row;
++            }
++        }
++        if (lane < rows_per_block) {
++            dst[int64_t(j)*stride_col_dst + row0 + lane] = value;
++        }
++    }
++}
+ #endif // !defined(GGML_USE_HIP)
+ 
+ template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float,
+@@ -615,6 +678,22 @@ void launch_mul_mat_vec_f_cuda(
+     }
+ 
+ #if !defined(GGML_USE_HIP)
++    if constexpr (ncols_dst <= 4 && !is_multi_token_id && (std::is_same_v<T, float> || std::is_same_v<T, nv_bfloat16>) &&
++                  std::is_same_v<T_y, float> && std::is_same_v<T_dst, float>) {
++        constexpr int rows_per_block = 4;
++        const bool fused = fusion.gate || fusion.x_bias || fusion.gate_bias || fusion.x_scale || fusion.gate_scale;
++        const bool wide  = ncols % 4 == 0 && stride_row % 4 == 0 && stride_col_y % 4 == 0 &&
++            (uintptr_t) x % (4*sizeof(T)) == 0 && (uintptr_t) y % (4*sizeof(float)) == 0;
++        if (ggml_cuda_info().devices[device].cc < GGML_CUDA_CC_PASCAL && warp_size == 32 && !ids && !fused && wide &&
++                nrows % rows_per_block == 0 && nchannels_dst == 1 && nsamples_or_ntokens == 1) {
++            const ggml_cuda_kernel_launch_params launch_params = {
++                dim3(nrows/rows_per_block, 1, 1), dim3(warp_size, 1, 1), 0, stream};
++            ggml_cuda_kernel_launch(mul_mat_vec_f_rows<T, ncols_dst, rows_per_block>, launch_params,
++                x, y, dst, ncols, stride_row, stride_col_y, stride_col_dst);
++            return;
++        }
++    }
++
+     if constexpr (ncols_dst == 1 && !is_multi_token_id && std::is_same_v<T, nv_bfloat16> && std::is_same_v<T_y, float> &&
+                   std::is_same_v<T_dst, float>) {
+         // short BF16 rows (e.g. a vocab-wide projection of a small rank): one warp per row instead of a block-wide reduction through shared memory
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 1c40c7e..eddb8d8 100644
+index 1c40c7e..cd237fe 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
 @@ -7,12 +7,14 @@
@@ -418,7 +513,136 @@ index 1c40c7e..eddb8d8 100644
                      }
                  }
              }
-@@ -1319,7 +1435,7 @@ static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {
+@@ -1263,7 +1379,18 @@ static __global__ void mul_mat_vec_q_moe(
+ 
+     // Write results
+     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+-        float result = tmp[threadIdx.x];
++        // tmp[threadIdx.x] would put the array in local memory, an index known at compile time keeps it in registers
++        const auto own_row = [&](const float (&sums)[c_rows_per_block]) {
++            float value = sums[0];
++#pragma unroll
++            for (int i = 1; i < c_rows_per_block; ++i) {
++                if (threadIdx.x == i) {
++                    value = sums[i];
++                }
++            }
++            return value;
++        };
++        float result = own_row(tmp);
+         if constexpr (has_fusion) {
+             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
+ 
+@@ -1276,7 +1403,7 @@ static __global__ void mul_mat_vec_q_moe(
+                 result += x_bias[bias_idx];
+             }
+             if (use_gate) {
+-                float gate_value = tmp_gate[threadIdx.x];
++                float gate_value = own_row(tmp_gate);
+                 if constexpr (type == GGML_TYPE_NVFP4) {
+                     if (gate_scale) {
+                         gate_value *= gate_scale[channel_x];
+@@ -1314,12 +1441,107 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ }
+ 
++// Like mul_mat_vec_q_moe for MXFP4 without fusion, with one thread per block of 32 weights.
++// The texture unit of a Maxwell SM takes about 14 loads per clock at any width up to 4 bytes. A block has 17 bytes, so
++// vec_dot_mxfp4_q8_1 reads the weights byte by byte. Five aligned words per block (the load of llama.cpp pull request
++// 36172) need a quarter of the loads. A warp computes two groups of rows with 16 threads each.
++template <int rows_per_group>
++__launch_bounds__(MMVQ_MAX_BATCH_SIZE*32, 1)
++static __global__ void mul_mat_vec_mxfp4_moe_wide(
++        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
++        const uint32_t ncols_x, const uint3 nchannels_y,
++        const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
++        const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
++        const uint32_t ncols_dst, const uint32_t ids_stride) {
++    const uint32_t * GGML_CUDA_RESTRICT vx  = (const uint32_t *) vx_ptr;
++    const uint32_t * GGML_CUDA_RESTRICT vy  = (const uint32_t *) vy_ptr;
++    const int32_t  * GGML_CUDA_RESTRICT ids = ids_ptr;
++    float          * GGML_CUDA_RESTRICT dst = dst_ptr;
++
++    constexpr int warp_size   = 32;
++    constexpr int row_lanes   = 16;
++    constexpr int y_words     = sizeof(block_q8_1)/4;
++    static_assert(sizeof(block_mxfp4) == 17 && y_words == 9, "wrong block sizes");
++
++    const uint32_t token_idx   = threadIdx.y;
++    const uint32_t channel_dst = blockIdx.y;
++    if (token_idx >= ncols_dst) {
++        return;
++    }
++
++    const int lane = threadIdx.x % row_lanes;
++    const int row0 = rows_per_group*(warp_size/row_lanes*blockIdx.x + threadIdx.x/row_lanes);
++    float * dst_row = dst + channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + lane;
++
++    const int32_t id = ids[channel_dst + token_idx*ids_stride];
++    if (id < 0) {
++        // a negative id skips the expert, its rows of the result are zero
++        if (lane < rows_per_group) {
++            *dst_row = 0.0f;
++        }
++        return;
++    }
++
++    const uint32_t block_y = fastmodulo(channel_dst, nchannels_y)*stride_channel_y + token_idx*stride_col_y;
++    const uint32_t block_x = id*stride_channel_x + row0*stride_row_x;
++    const int      blocks  = ncols_x/QK_MXFP4;
++
++    float tmp[rows_per_group] = {0.0f};
++    for (int kb = lane; kb < blocks; kb += row_lanes) {
++        const uint32_t * y  = vy + y_words*(block_y + kb);
++        const uint32_t   ds = y[0];
++        const float      dy = 0.5f*__low2float(*(const half2 *) &ds);
++        int qy[8];
++#pragma unroll
++        for (int k = 0; k < 8; ++k) {
++            qy[k] = y[1 + k];
++        }
++#pragma unroll
++        for (int i = 0; i < rows_per_group; ++i) {
++            const uint32_t   offset = sizeof(block_mxfp4)*(block_x + i*stride_row_x + kb);
++            const uint32_t * x      = vx + offset/4;
++            const uint32_t   rem    = offset % 4;
++
++            uint32_t       word  = x[0];
++            const uint32_t e     = (word >> (8*rem)) & 0xFF;
++            const uint32_t shift = 8*(rem + 1);
++
++            int sumi = 0;
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                const uint32_t next = x[1 + k];
++                const int2     v    = get_int_from_table_16((int) __funnelshift_rc(word, next, shift), kvalues_mxfp4);
++                word = next;
++                sumi = ggml_cuda_dp4a(v.x, qy[k], sumi);
++                sumi = ggml_cuda_dp4a(v.y, qy[k + 4], sumi);
++            }
++            tmp[i] += ggml_cuda_e8m0_to_fp32(e)*dy*sumi;
++        }
++    }
++
++    float value = 0.0f;
++#pragma unroll
++    for (int i = 0; i < rows_per_group; ++i) {
++        float sum = tmp[i];
++#pragma unroll
++        for (int offset = row_lanes/2; offset > 0; offset >>= 1) {
++            sum += __shfl_xor_sync(0xffffffff, sum, offset, warp_size);
++        }
++        if (lane == i) { // an index known at compile time keeps the sums in registers
++            value = sum;
++        }
++    }
++    if (lane < rows_per_group) {
++        *dst_row = value;
++    }
++}
++
+ static bool mmvq_has_fusion(const ggml_cuda_mm_fusion_args_device & fusion) {
+     return fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
  }
  
@@ -427,7 +651,7 @@ index 1c40c7e..eddb8d8 100644
  static void mul_mat_vec_q_moe_launch(
          const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
          const ggml_type type_dst, const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
-@@ -1328,7 +1444,6 @@ static void mul_mat_vec_q_moe_launch(
+@@ -1328,7 +1550,6 @@ static void mul_mat_vec_q_moe_launch(
          const uint32_t ncols_dst, const uint32_t ids_stride,
          const int warp_size, const int nchannels_dst, cudaStream_t stream) {
  
@@ -435,7 +659,7 @@ index 1c40c7e..eddb8d8 100644
      const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
      const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
      const dim3 block_dims(warp_size, ncols_dst);
-@@ -1445,10 +1560,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1445,10 +1666,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
          const int nchannels_x, const int nchannels_y, const int nchannels_dst,
          const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
          const int nsamples_x, const int nsamples_dst, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -448,16 +672,29 @@ index 1c40c7e..eddb8d8 100644
  
      const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
      const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
-@@ -1463,7 +1579,22 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1463,7 +1685,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
  
      if (has_ids && ncols_dst > 1) {
          // Multi-token MUL_MAT_ID path - dedicated MoE kernel
 -        mul_mat_vec_q_moe_launch<type>(
++        if constexpr (type == GGML_TYPE_MXFP4) {
++            constexpr int rows_per_group = 4;
++            if (table_id == MMVQ_PARAMETERS_MAXWELL && !mmvq_has_fusion(fusion) && !fusion.shared_up && type_dst == GGML_TYPE_F32 &&
++                    nrows_x % (2*rows_per_group) == 0 && (uintptr_t) vx % 4 == 0) {
++                const ggml_cuda_kernel_launch_params launch_params = {
++                    dim3(nrows_x/(2*rows_per_group), nchannels_dst, 1), dim3(warp_size, ncols_dst, 1), 0, stream};
++                ggml_cuda_kernel_launch(mul_mat_vec_mxfp4_moe_wide<rows_per_group>, launch_params,
++                    vx, vy, ids, (float *) dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
++                    stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride);
++                return;
++            }
++        }
 +        // 2 rows per block give the best performance on the devices it was tuned for.
 +        // sm_50, MXFP4: with rows of 768 or 1024 values a thread runs 1.5 or 2 iterations, so the setup of a block and
 +        // its warp reductions take most of the time. 4 rows per block need 13 to 22% less time on GM107.
 +        // The rows of a block are read without a bounds check, so 4 rows are used only if they divide nrows_x.
-+        if constexpr (type == GGML_TYPE_MXFP4) {
++        if constexpr (type == GGML_TYPE_MXFP4 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
++                      type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0) {
 +            static const int rows_env = getenv("GGML_CUDA_MOE_ROWS") ? atoi(getenv("GGML_CUDA_MOE_ROWS")) : 0; // 2 or 4 for tests
 +            if ((rows_env == 4 || (rows_env == 0 && table_id == MMVQ_PARAMETERS_MAXWELL)) && nrows_x % 4 == 0) {
 +                mul_mat_vec_q_moe_launch<type, 4>(
@@ -472,7 +709,7 @@ index 1c40c7e..eddb8d8 100644
              vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, nrows_x,
              stride_row_x, stride_col_y, stride_col_dst,
              stride_channel_x, stride_channel_y, stride_channel_dst,
-@@ -1498,6 +1629,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1498,6 +1748,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
      if (ncols_dst == 1) {
          const auto launch_single = [&](auto fusion_tag) {
              constexpr bool fused = decltype(fusion_tag)::value;
@@ -489,7 +726,7 @@ index 1c40c7e..eddb8d8 100644
              if (small_k) {
                  launch(mul_mat_vec_q<type, 1, fused, true>);
              } else if (halve_iters) {
-@@ -1514,6 +1655,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1514,6 +1774,19 @@ static void mul_mat_vec_q_switch_ncols_dst(
          return;
      }
  
@@ -509,7 +746,7 @@ index 1c40c7e..eddb8d8 100644
      switch (ncols_dst) {
          case 2: launch(mul_mat_vec_q<type, 2, false>); break;
          case 3: launch(mul_mat_vec_q<type, 3, false>); break;
-@@ -1692,6 +1846,32 @@ static void mul_mat_vec_q_switch_type(
+@@ -1692,6 +1965,32 @@ static void mul_mat_vec_q_switch_type(
  }
  
  // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
@@ -542,7 +779,7 @@ index 1c40c7e..eddb8d8 100644
  static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
      if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
          return src1_q8_1_d;
-@@ -1724,7 +1904,7 @@ static void mul_mat_vec_q_group_launch(
+@@ -1724,7 +2023,7 @@ static void mul_mat_vec_q_group_launch(
      const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
      // x, dst and their strides come from args, a group has no ids, fusion, channels or samples
      const uint3 one = init_fastdiv_values(1);
@@ -551,7 +788,7 @@ index 1c40c7e..eddb8d8 100644
          nullptr, vy, nullptr, ggml_cuda_mm_fusion_args_device{}, nullptr, GGML_TYPE_F32, (uint32_t) ncols_x, 0u, one, 0u, (uint32_t) stride_col_y, 0u,
          one, 0u, 0u, 0u, one, 0u, 0u, 0u, 0u, args);
  }
-@@ -1949,8 +2129,9 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1949,8 +2248,9 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -562,7 +799,7 @@ index 1c40c7e..eddb8d8 100644
  
      const int64_t s01 = src0->nb[1] / ts_src0;
      const int64_t s11 = ne10_padded / QK8_1;
-@@ -1974,6 +2155,15 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1974,6 +2274,15 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  

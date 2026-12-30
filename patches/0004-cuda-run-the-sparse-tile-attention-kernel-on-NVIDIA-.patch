@@ -1,15 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:31 +0100
 Subject: [PATCH] cuda: run the sparse tile attention kernel on NVIDIA GPUs
 
-The sparse variant was compiled for HIP only. An NVIDIA GPU without
+The sparse variant was compiled for HIP only, so an NVIDIA GPU without
 tensor cores walked the whole cache under a top-k mask.
-GGML_CUDA_FATTN_TILE_SPARSE_RATIO=N selects the sparse kernel when the
-cache holds N times more keys than the mask leaves visible.
 
-The Q heads of one K/V head share a block for every head ratio. Ratios
-of 3, 5 and 7 are padded to the next block width.
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  ggml/src/ggml-cuda/fattn-tile.cuh | 39 ++++++++++++++++++++++++++-----
  ggml/src/ggml-cuda/fattn.cu       | 26 +++++++++++++++++++++

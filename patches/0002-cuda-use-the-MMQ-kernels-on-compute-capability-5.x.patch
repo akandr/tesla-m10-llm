@@ -1,14 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:31 +0100
 Subject: [PATCH] cuda: use the MMQ kernels on compute capability 5.x
 
-Upstream does not use the MMQ kernels on GPUs before Pascal. The fallback
-converts the whole matrix to F32 for every call. The kernels also run
-without dp4a. Dense matrices use them up to a column count per
-type (24 to 128). Experts use them when more than one GPU is present:
-the fallback synchronises the stream, so the GPUs worked one after the
-other.
+On GPUs before Pascal the fallback converts the whole matrix to F32 for
+every batch. The MMQ kernels also run without dp4a.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  .../src/ggml-cuda/mmq-config-pascal-older.cuh | 16 +++++-----
  ggml/src/ggml-cuda/mmq.cu                     | 30 +++++++++++++++++--

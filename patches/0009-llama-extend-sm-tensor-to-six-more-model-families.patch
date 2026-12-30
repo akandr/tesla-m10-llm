@@ -1,24 +1,128 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:32 +0100
 Subject: [PATCH] llama: extend -sm tensor to six more model families
 
-Add split rules for nemochonk, nemotron_h_moe, flint, inkling2, laguna
-and for qwen35 files with Hadamard-folded weights. Recurrent mixers are
-split by their independent groups, so a layer needs one reduction.
+Upstream refuses the split for these architectures or leaves GPUs idle.
+Recurrent mixers are cut along their independent groups, so that a layer
+needs one reduction. Flint and Laguna scale the input of an expert by its
+largest value. Each GPU takes the largest value of its slice and undoes
+the scale before the reduction.
 
-flint and laguna need LLAMA_MOE_AMAX_OFF=1, nemochonk needs
-LLAMA_NEMOCHONK_TENSOR=1, inkling2 needs LLAMA_INKLING_TENSOR=1 and
-GGML_META_FATTN_BIAS=1.
+Assisted-by: Claude:claude-fable-5-2
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
- src/llama-arch.cpp  |  16 ++-
- src/llama-model.cpp | 327 ++++++++++++++++++++++++++++++++++++++++----
- src/llama-model.h   |   3 +
- src/models/models.h |   1 +
- 4 files changed, 323 insertions(+), 24 deletions(-)
+ ggml/src/ggml-backend-meta.cpp |  43 ++++-
+ src/llama-arch.cpp             |  14 +-
+ src/llama-graph.cpp            |   2 +-
+ src/llama-model.cpp            | 327 ++++++++++++++++++++++++++++++---
+ src/llama-model.h              |   3 +
+ src/models/models.h            |   1 +
+ 6 files changed, 362 insertions(+), 28 deletions(-)
 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 9c8d9d9..ec56246 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -720,6 +720,12 @@ static int ggml_backend_meta_view_slab_dim(const struct ggml_tensor * view, cons
+     return -1;
+ }
+ 
++// maximum of a whole row: [n, a, b, c] -> [1, a, b, c]
++static bool ggml_backend_meta_is_row_max(const struct ggml_tensor * tensor) {
++    return tensor->op == GGML_OP_POOL_1D && tensor->op_params[0] == GGML_OP_POOL_MAX && tensor->ne[0] == 1 &&
++        tensor->op_params[1] == tensor->src[0]->ne[0] && tensor->op_params[3] == 0;
++}
++
+ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(const struct ggml_tensor * tensor, bool assume_sync);
+ 
+ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+@@ -815,6 +821,21 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         if (src_ss[0].axis == src_ss[1].axis && src_ss[0].axis != concat_axis) {
+             return src_ss[0];
+         }
++        if (src_ss[0].axis == src_ss[1].axis && concat_axis >= 0 && concat_axis < GGML_MAX_DIMS) {
++            // both parts are split along the concat axis: a device concatenates its own slices,
++            // the device shares must be the same in both parts (checked when the sizes are derived)
++            return {concat_axis, {0}, {1}, 1};
++        }
++        return handle_generic(src_ss, /*scalar_only =*/ true);
++    };
++
++    // The maximum of a row that is split over the devices stays local: every device has the maximum of its slice.
++    // This is enough for the rescaling of the expert input (x/e, then e*(W*x)), because the devices apply their e
++    // to their partial products. The graph construction checks that no reduction comes in between.
++    auto handle_pool_1d = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
++        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && ggml_backend_meta_is_row_max(tensor)) {
++            return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
++        }
+         return handle_generic(src_ss, /*scalar_only =*/ true);
+     };
+ 
+@@ -1434,12 +1455,14 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_CONV_3D:
+             case GGML_OP_CONV_2D_DW:
+             case GGML_OP_CONV_TRANSPOSE_2D:
+-            case GGML_OP_POOL_1D:
+             case GGML_OP_POOL_2D:
+             case GGML_OP_POOL_2D_BACK:
+             case GGML_OP_UPSCALE: {
+                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
+             } break;
++            case GGML_OP_POOL_1D: {
++                split_state = handle_pool_1d(src_ss);
++            } break;
+             case GGML_OP_PAD: {
+                 split_state = handle_pad(src_ss);
+             } break;
+@@ -1772,6 +1795,9 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+                 t_ij->src[i] = ggml_backend_meta_buffer_simple_tensor(tensor->src[i], j);
+             }
+         }
++        if (ggml_backend_meta_is_row_max(tensor)) {
++            t_ij->op_params[1] = t_ij->op_params[2] = (int32_t) t_ij->src[0]->ne[0];
++        }
+ 
+         simple_tensors.push_back(t_ij);
+     }
+@@ -3006,12 +3032,22 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                 return i_delayed;
+             };
+ 
++            // a scale made from the maximum of a split row differs between the devices, see handle_pool_1d
++            auto is_local_scale = [&](const ggml_tensor * t) -> bool {
++                while (t != nullptr && (t->op == GGML_OP_UNARY || t->op == GGML_OP_SCALE || t->op == GGML_OP_LOG || t->op == GGML_OP_CLAMP)) {
++                    t = t->src[0];
++                }
++                return t != nullptr && ggml_backend_meta_is_row_max(t) &&
++                    ggml_backend_meta_get_split_state(t->src[0], false).axis == GGML_BACKEND_SPLIT_AXIS_0;
++            };
++
+             int i_start = 0;
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+                 if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
+                     continue;
+                 }
++                ends_partial = false;
+                 const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);
+                 if (split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL) {
+                     max_tmp_size = std::max(max_tmp_size, ggml_nbytes(node));
+@@ -3022,6 +3058,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+                 }
+ 
+                 const int i_delayed = get_i_delayed(i);
++                ends_partial = split_state.axis == GGML_BACKEND_SPLIT_AXIS_PARTIAL;
++                if (ends_partial && i_delayed + 1 < cgraph->n_nodes) {
++                    const ggml_tensor * next = cgraph->nodes[i_delayed + 1];
++                    GGML_ASSERT(!(next->op == GGML_OP_MUL && next->src[0] == cgraph->nodes[i_delayed] && is_local_scale(next->src[1])));
++                }
+ 
+                 // If we can delay the AllReduce we need to consider the interaction with zero-sized tensor slices.
+                 // A backend with such a slice would normally have valid data after participating in the AllReduce with a node that has
 diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
-index a403a45..85e5917 100644
+index a403a45..77712eb 100644
 --- a/src/llama-arch.cpp
 +++ b/src/llama-arch.cpp
 @@ -3,6 +3,7 @@
@@ -29,15 +133,11 @@ index a403a45..85e5917 100644
  #include <map>
  #include <vector>
  
-@@ -1613,6 +1614,20 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
+@@ -1613,6 +1614,16 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
  }
  
  bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
 +    switch (arch) {
-+        case LLM_ARCH_FLINT:  // [TAG_MOE_AMAX_SCALE]
-+        case LLM_ARCH_LAGUNA: // [TAG_MOE_AMAX_SCALE]
-+            // without the amax rescaling of the expert input nothing in the graph blocks the split
-+            return getenv("LLAMA_MOE_AMAX_SKIP") != nullptr || getenv("LLAMA_MOE_AMAX_OFF") != nullptr;
 +        case LLM_ARCH_INKLING2:
 +        case LLM_ARCH_INKLING2_LOOP:
 +            // experts and output layer only, see llama_meta_device_get_split_state
@@ -50,7 +150,7 @@ index a403a45..85e5917 100644
      switch (arch) {
          case LLM_ARCH_QUARK:  // the value residual mixes all KV heads of layer 0 into the values of every layer
          case LLM_ARCH_APERTUS:
-@@ -1645,7 +1660,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+@@ -1645,7 +1656,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
          case LLM_ARCH_T5:
          case LLM_ARCH_COHERE_ASR_V2:
          case LLM_ARCH_NEMOTRON_H:
@@ -58,6 +158,28 @@ index a403a45..85e5917 100644
          case LLM_ARCH_GRANITE_HYBRID:
          case LLM_ARCH_MINIMAX_01:
          case LLM_ARCH_MINIMAX_M2:
+@@ -1654,8 +1664,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_MISTRAL_LARGE4:
+         case LLM_ARCH_NEMOCHONK:
+         case LLM_ARCH_MELLUM: // [TAG_MOE_AMAX_SCALE]
+-        case LLM_ARCH_FLINT:  // [TAG_MOE_AMAX_SCALE]
+-        case LLM_ARCH_LAGUNA: // [TAG_MOE_AMAX_SCALE]
+         case LLM_ARCH_KIMI_LINEAR:
+         case LLM_ARCH_BAILINGMOE3:
+         case LLM_ARCH_KIMI_K3:
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 21967fd..9a0e00d 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2764,7 +2764,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+ 
+         // TODO: this graph-level rescaling should only be applied when the corresponding backend does not support
+         //       ggml_prec_set_src(experts, GGML_PREC_BF16, 1);
+-        //       the amax op cannot be split across devices, so these architectures are denied -sm tensor [TAG_MOE_AMAX_SCALE]
++        //       the devices scale by the maximum of their own slice with -sm tensor [TAG_MOE_AMAX_SCALE]
+         //       ref: https://github.com/ggml-org/llama.cpp/pull/30656#issuecomment-6269597922
+         const bool use_amax = llm_arch_mmid_down_bf16(arch) && prec_policy.get_src1(down_exps) != GGML_PREC_BF16;
+ 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index ceeb7f2..7ba3a35 100644
 --- a/src/llama-model.cpp

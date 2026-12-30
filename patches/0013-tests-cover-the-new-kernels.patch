@@ -1,10 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:54 +0100
+Date: Wed, 30 Dec 2026 23:22:32 +0100
 Subject: [PATCH] tests: cover the new kernels
 
-Add indexer batches of 2 to 7 tokens. TBO_MM and TBO_MMID define
-performance cases for MUL_MAT and MUL_MAT_ID.
+The indexer paths depend on the batch size, and the upstream cases leave
+out 2 to 7 tokens.
+
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  tests/test-backend-ops/attention.cpp | 15 ++++++++
  tests/test-backend-ops/gemm.cpp      | 51 ++++++++++++++++++++++++++++

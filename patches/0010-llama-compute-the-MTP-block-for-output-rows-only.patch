@@ -1,15 +1,14 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:32 +0100
 Subject: [PATCH] llama: compute the MTP block for output rows only
 
 The draft context needs keys and values of every token and the output of
-the last one. With LLAMA_MTP_OUT_ROWS=1 attention, indexer and experts
-run for output rows only. The compute buffer shrinks from 514 to 24 MiB
-per GPU at a context of 64k tokens.
+the last one. The compute buffer shrinks from 514 to 24 MiB per GPU at a
+context of 64k tokens.
 
-Pass the number of visible keys to the attention operator, the sparse
-kernel is selected by it.
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  src/llama-graph.cpp      | 21 ++++++++--
  src/models/models.h      |  9 +++--
@@ -17,7 +16,7 @@ kernel is selected by it.
  3 files changed, 93 insertions(+), 19 deletions(-)
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 21967fd..867efea 100644
+index 9a0e00d..b77ba22 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -3685,15 +3685,23 @@ ggml_tensor * llm_graph_context::build_attn(

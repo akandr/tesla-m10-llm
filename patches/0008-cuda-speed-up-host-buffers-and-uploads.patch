@@ -1,14 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 17:19:53 +0100
+Date: Wed, 30 Dec 2026 23:22:31 +0100
 Subject: [PATCH] cuda: speed up host buffers and uploads
 
-GGML_CUDA_HOST_MMAP=N takes pinned buffers from an anonymous mapping that
-N threads fault in. 48 GiB take 7.2 s, cudaMallocHost needs 16.2 s.
-Direct reads go straight into the destination buffer.
+cudaMallocHost needs 16.2 s for 48 GiB. A mapping that 4 threads fault in
+takes 7.2 s.
 
-Uploads use a stream of their own and run next to the kernels.
-GGML_CUDA_GRAPH_FORCE=1 keeps CUDA graphs on GPUs older than Volta.
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  ggml/src/ggml-cuda/common-context.cuh |   5 +
  ggml/src/ggml-cuda/ggml-cuda.cu       | 162 +++++++++++++++++++++++++-
