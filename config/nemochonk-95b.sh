@@ -9,10 +9,10 @@ context=${CONTEXT:-65536}
 
 # a longer context leaves less GPU memory for expert copies and for the micro-batch
 case $context in
-    65536)  hot=4864 batch="-b 4096 -ub 2048 --spec-draft-n-ubatch 512"
+    65536)  hot=64k  batch="-b 4096 -ub 2048 --spec-draft-n-ubatch 512"
             export GGML_META_ALLOC_SPLIT=1 ;; # split activations take one share per GPU
-    131072) hot=4736 batch="-b 2048 -ub 512" ;;
-    262144) hot=2560 batch="-b 2048 -ub 512" ;;
+    131072) hot=128k batch="-b 2048 -ub 512" ;;
+    262144) hot=256k batch="-b 2048 -ub 512" ;;
     *)      echo "CONTEXT must be 65536, 131072 or 262144" >&2; exit 1 ;;
 esac
 
@@ -38,8 +38,9 @@ export GGML_CUDA_INDEXER_GEMM=64           # indexer through SGEMM from 64 token
 export GGML_CUDA_INDEXER_KEY=1             # one thread per key below 8 tokens
 
 export LLAMA_MTP_OUT_ROWS=1                # the MTP block computes output rows only
+export LLAMA_ROUTER_BF16=1                 # the F32 routers hold BF16 values, the GPUs get them as BF16
 
 exec "${LLAMA:?}"/llama-server -m "${MODELS:?}"/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf \
     -c $context $batch -ngl 99 -sm tensor --fit off -lm dio -lzm off -t 4 -fa on -np 1 --jinja \
-    -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU' --cache-ram 6144 \
+    -ot 'blk[.][0-9]+[.]ffn_(up_exps|down_exps|gate_inp)[.]weight=CPU' --cache-ram 6144 \
     --spec-type draft-mtp --spec-draft-n-max 1 "$@"

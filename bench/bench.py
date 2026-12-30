@@ -14,6 +14,7 @@ another entry whose env and args come first. {models} and {repo} in args and env
 Prompt mode sends four prompts: three coding tasks with 512 new tokens each and one text of about
 4000 tokens with 256 new tokens. Conversation mode adds N characters of the corpus (default 12000) and
 a question per turn, with 128 new tokens per answer, and keeps the whole history. Sampling is greedy.
+The server log and the answers go to a directory named after the CSV file.
 A run starts when every GPU is below 55 C.
 """
 import argparse, csv, json, os, shlex, subprocess, sys, threading, time, urllib.request
@@ -88,23 +89,25 @@ def ask(messages, max_tokens, cache):
     req = urllib.request.Request(URL + "/v1/chat/completions", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
     reply = json.load(urllib.request.urlopen(req, timeout=7200))
-    return reply["choices"][0]["message"].get("content") or "", reply["timings"]
+    message = reply["choices"][0]["message"]
+    return message.get("content") or "", message.get("reasoning_content") or "", reply["timings"]
 
 
 def steps(args):
     if not args.conversation:
         for name in ("gen", "edit", "tests", "long"):
             text = (HERE / "prompts" / f"{name}.txt").read_text()
-            yield name, ask([{"role": "user", "content": text}], 256 if name == "long" else 512, False)[1]
+            answer, reasoning, timings = ask([{"role": "user", "content": text}], 256 if name == "long" else 512, False)
+            yield name, reasoning + answer, timings
         return
     corpus, history = Path(args.corpus).read_text(), []
     for i in range(args.conversation):
         part = corpus[i * args.chars:(i + 1) * args.chars]
         history.append({"role": "user", "content": f"Part {i + 1} of a C++ file follows. Name the two functions in it "
                         f"that are most likely to hide a bug and say why in three sentences.\n\n```cpp\n{part}\n```"})
-        answer, timings = ask(history, 128, True)
+        answer, reasoning, timings = ask(history, 128, True)
         history.append({"role": "assistant", "content": answer})
-        yield f"turn{i + 1}", timings
+        yield f"turn{i + 1}", reasoning + answer, timings
 
 
 def resolve(configs, name):
@@ -139,7 +142,8 @@ def main():
                 if not server.wait_ready():
                     print(f"{name}: server exited, see {server.log.name}", flush=True)
                     continue
-                for step, t in steps(args):
+                for step, text, t in steps(args):
+                    (log_dir / f"{name.replace('/', '-')}-{step}.txt").write_text(text)
                     row = dict(name=name, step=step, prompt_tokens=t["prompt_n"], cached_tokens=t.get("cache_n", 0),
                                prompt_tps=round(t["prompt_per_second"], 2), gen_tokens=t["predicted_n"],
                                gen_tps=round(t["predicted_per_second"], 2), drafted=t.get("draft_n", ""),

@@ -112,5 +112,34 @@
    "GGML_META_ALLOC_SPLIT": 1
   },
   "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU'"
+ },
+ "9 work between the kernels": {
+  "base": "8 smaller buffers, larger hot set"
+ },
+ "10 routers as BF16, experts of the draft": {
+  "build": "m10",
+  "env": {
+   "GGML_CUDA_GRAPH_FORCE": 1,
+   "GGML_CUDA_AR_BF16_THRESHOLD": 0,
+   "LLAMA_NEMOCHONK_TENSOR": 1,
+   "GGML_META_OP_OFFLOAD": 1,
+   "GGML_META_FAST_HOST_INPUT": 1,
+   "GGML_CUDA_HOST_MMAP": 4,
+   "GGML_META_OP_OFFLOAD_MIN": 384,
+   "LLAMA_MOE_HOT_ADAPT": 1,
+   "LLAMA_MOE_HOT_MARGIN": 4,
+   "LLAMA_MOE_HOT_DECAY": 0.98,
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-64k.txt",
+   "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4,
+   "GGML_CUDA_INDEXER_GEMM": 64,
+   "GGML_CUDA_AR_HOST_SUM": 4194304,
+   "GGML_SCHED_EARLY_COPY": 11,
+   "LLAMA_MOE_HOT_IDS_FIRST": 384,
+   "GGML_CUDA_INDEXER_KEY": 1,
+   "LLAMA_MTP_OUT_ROWS": 1,
+   "GGML_META_ALLOC_SPLIT": 1,
+   "LLAMA_ROUTER_BF16": 1
+  },
+  "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up_exps|down_exps|gate_inp)[.]weight=CPU'"
  }
 }

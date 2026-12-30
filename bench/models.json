@@ -76,9 +76,7 @@
  },
  "flint/m10": {
   "base": "m10",
-  "env": {
-   "LLAMA_MOE_AMAX_OFF": 1
-  },
+  "env": {},
   "args": "-lm none -b 1024 -ub 1024 -m {models}/flint-v1.1-UD-Q4_K_XL-down32.gguf -c 65536"
  },
  "qwen4/m10": {
@@ -132,19 +130,19 @@
   "base": "m10-host-experts",
   "env": {
    "LLAMA_NEMOCHONK_TENSOR": 1,
-   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-4864.txt",
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-64k.txt",
    "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4,
    "GGML_CUDA_INDEXER_GEMM": 64,
    "GGML_CUDA_INDEXER_KEY": 1,
    "LLAMA_MTP_OUT_ROWS": 1,
-   "GGML_META_ALLOC_SPLIT": 1
+   "GGML_META_ALLOC_SPLIT": 1,
+   "LLAMA_ROUTER_BF16": 1
   },
-  "args": "-b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU' -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1"
+  "args": "-b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up_exps|down_exps|gate_inp)[.]weight=CPU' -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1"
  },
  "laguna/m10": {
   "base": "m10-host-experts",
   "env": {
-   "LLAMA_MOE_AMAX_OFF": 1,
    "LLAMA_MOE_HOT": "{repo}/config/laguna-hot-40.txt"
   },
   "args": "--ctx-checkpoints 8 -b 4096 -ub 1024 -ot 'blk[.](1|2|3|4|5|8|9|10|11|12|13|14|15|16|17|20|21|22|23|24|25|26|27|28|29|32|33|34|35|36|37|38|39|40|41|44|45|46|47)[.]ffn_(up|gate|down)_exps[.]weight=CPU' -m {models}/Laguna-S-2.1-Q4_K_M-00001-of-00002.gguf -c 65536"
@@ -153,24 +151,26 @@
   "base": "m10-host-experts",
   "env": {
    "LLAMA_NEMOCHONK_TENSOR": 1,
-   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-4736.txt",
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-128k.txt",
    "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4,
    "GGML_CUDA_INDEXER_GEMM": 64,
    "GGML_CUDA_INDEXER_KEY": 1,
-   "LLAMA_MTP_OUT_ROWS": 1
+   "LLAMA_MTP_OUT_ROWS": 1,
+   "LLAMA_ROUTER_BF16": 1
   },
-  "args": "-b 2048 -ub 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU' -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 131072 --spec-type draft-mtp --spec-draft-n-max 1"
+  "args": "-b 2048 -ub 512 -ot 'blk[.][0-9]+[.]ffn_(up_exps|down_exps|gate_inp)[.]weight=CPU' -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 131072 --spec-type draft-mtp --spec-draft-n-max 1"
  },
  "nemochonk/m10-256k": {
   "base": "m10-host-experts",
   "env": {
    "LLAMA_NEMOCHONK_TENSOR": 1,
-   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-2560.txt",
+   "LLAMA_MOE_HOT": "{repo}/config/nemochonk-hot-256k.txt",
    "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4,
    "GGML_CUDA_INDEXER_GEMM": 64,
    "GGML_CUDA_INDEXER_KEY": 1,
-   "LLAMA_MTP_OUT_ROWS": 1
+   "LLAMA_MTP_OUT_ROWS": 1,
+   "LLAMA_ROUTER_BF16": 1
   },
-  "args": "-b 2048 -ub 512 -ot 'blk[.][0-9]+[.]ffn_(up|down)_exps[.]weight=CPU' -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 262144 --spec-type draft-mtp --spec-draft-n-max 1"
+  "args": "-b 2048 -ub 512 -ot 'blk[.][0-9]+[.]ffn_(up_exps|down_exps|gate_inp)[.]weight=CPU' -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 262144 --spec-type draft-mtp --spec-draft-n-max 1"
  }
 }
