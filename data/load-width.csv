@@ -1,0 +1,8 @@
+# Read-only global loads (LDG.CI) on one GM107 at 1137 MHz by width. cached: every warp reads the same 4 KiB,
+# loads of one thread per clock and SM. stream: 256 MiB read once.
+bytes,cached_loads_per_clock,stream_gb_per_s
+1,14.3,52.3
+2,14.1,69.9
+4,14.2,74.9
+8,7.2,76.0
+16,3.6,75.5

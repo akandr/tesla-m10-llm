@@ -1,0 +1,10 @@
+# NemoChonk 95B, context 65536, 53 W, 1.6k prompt tokens. Milliseconds per step (one draft token and its verification):
+# generation time divided by the number of drafts. rewrite: a file of 5.5 KB, explain: 600 tokens. Changes add up from top to bottom.
+change,rewrite,explain
+before,78.8,81.4
+subgraphs kept between steps,71.7,73.8
+128 experts of the MTP block on the GPUs,71.1,73.2
+short candidate list,69.1,71.5
+router kernel with 4 rows per warp,68.5,70.6
+routers as BF16,67.4,69.4
+aligned reads of MXFP4 experts,65.4,68.6

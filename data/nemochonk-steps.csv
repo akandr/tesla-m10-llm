@@ -79,3 +79,23 @@ name,step,prompt_tokens,cached_tokens,prompt_tps,gen_tokens,gen_tps,drafted,acce
 "8 smaller buffers, larger hot set",turn8,3139,22119,132.74,128,17.74,74,52,7686,50.5,68
 "8 smaller buffers, larger hot set",turn9,3074,25254,132.05,128,17.18,78,48,7692,50.5,69
 "8 smaller buffers, larger hot set",turn10,2949,28324,128.46,128,18.46,72,54,7698,50.5,70
+9 work between the kernels,turn1,3257,0,136.93,128,19.94,73,53,7670,50.1,58
+9 work between the kernels,turn2,3367,3253,137.97,128,21.28,70,56,7670,50.3,60
+9 work between the kernels,turn3,2829,6616,133.29,128,21.41,72,55,7684,50.4,62
+9 work between the kernels,turn4,3090,9441,136.28,128,21.65,70,56,7684,50.4,64
+9 work between the kernels,turn5,3090,12527,134.88,128,21.61,71,56,7684,50.4,66
+9 work between the kernels,turn6,3176,15613,135.88,128,20.53,76,50,7684,50.4,67
+9 work between the kernels,turn7,3338,18785,135.62,128,20.45,73,53,7684,50.5,67
+9 work between the kernels,turn8,3139,22119,132.8,128,19.96,75,51,7686,50.5,68
+9 work between the kernels,turn9,3074,25254,131.92,128,19.13,79,47,7692,50.5,69
+9 work between the kernels,turn10,2949,28324,128.26,128,21.44,71,56,7698,50.5,69
+"10 routers as BF16, experts of the draft",turn1,3257,0,136.83,128,20.14,73,53,7685,50.4,59
+"10 routers as BF16, experts of the draft",turn2,3367,3253,137.95,128,20.7,72,54,7685,50.5,61
+"10 routers as BF16, experts of the draft",turn3,2829,6616,133.22,128,21.84,71,55,7699,50.7,63
+"10 routers as BF16, experts of the draft",turn4,3090,9441,136.26,128,22.26,70,56,7699,50.7,64
+"10 routers as BF16, experts of the draft",turn5,3090,12527,134.78,128,20.63,75,51,7699,50.7,65
+"10 routers as BF16, experts of the draft",turn6,3176,15613,135.8,128,21.84,75,52,7699,50.7,67
+"10 routers as BF16, experts of the draft",turn7,3338,18785,135.39,128,20.6,76,50,7699,50.7,68
+"10 routers as BF16, experts of the draft",turn8,3139,22119,132.75,128,20.45,76,51,7701,50.8,68
+"10 routers as BF16, experts of the draft",turn9,3074,25254,131.93,128,19.27,80,46,7707,50.8,69
+"10 routers as BF16, experts of the draft",turn10,2949,28324,128.12,128,21.3,72,54,7713,50.8,69
