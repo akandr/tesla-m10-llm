@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 23:22:31 +0100
+Date: Thu, 31 Dec 2026 04:12:24 +0100
 Subject: [PATCH] cuda: reduce over more than two GPUs without NCCL
 
 NCCL 2.32 has no code for sm_50, and the built-in AllReduce takes two
@@ -10,12 +10,12 @@ would otherwise read those of all others over the shared link.
 Assisted-by: Claude:claude-fable-5-2
 Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
- ggml/src/ggml-cuda/allreduce.cu | 512 ++++++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/allreduce.cu | 517 ++++++++++++++++++++++++++++++--
  ggml/src/ggml-cuda/ggml-cuda.cu |  61 +++-
- 2 files changed, 539 insertions(+), 34 deletions(-)
+ 2 files changed, 542 insertions(+), 36 deletions(-)
 
 diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
-index 2c7bfc3..4459343 100644
+index 2c7bfc3..4486557 100644
 --- a/ggml/src/ggml-cuda/allreduce.cu
 +++ b/ggml/src/ggml-cuda/allreduce.cu
 @@ -1,3 +1,4 @@
@@ -216,18 +216,22 @@ index 2c7bfc3..4459343 100644
  // Combined load-convert-add kernel.  The peer's contribution arrives as T_src
  // (which may be a lower-precision type than T_dst when the BF16 round-trip is
  // active).  For bit-equivalence between the two GPUs, dst is first rounded
-@@ -228,11 +364,39 @@ static __global__ void ggml_cuda_ar_add_kernel(
+@@ -227,13 +363,42 @@ static __global__ void ggml_cuda_ar_add_kernel(
+ // Pipeline structure
  // ---------------------------------------------------------------------------
  
- // Number of slots in the event / arrival ring.  Two slots is sufficient:
+-// Number of slots in the event / arrival ring.  Two slots is sufficient:
 -// lockstep guarantees the two GPUs are at most one AR (or chunk) apart, so
 -// slot[N%2] is always safe to reuse -- peer has already consumed slot[N%2]
++// Number of slots in the event / arrival ring.  Two slots are sufficient for correct results:
 +// lockstep guarantees the GPUs are at most one AR (or chunk) apart, so
 +// slot[N%2] is always safe to reuse -- the peers have already consumed slot[N%2]
  // from AR N-2 by the time we get to AR N.  acquire_slot's
 -// cudaEventSynchronize on ev.ker for both devices makes that consumption
 +// cudaEventSynchronize on ev.ker for all devices makes that consumption
  // explicit before we overwrite host_buf[slot] for the new AR.
+-static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
++// That wait also holds the host back: with two slots it cannot queue work past the second AR ahead of the devices.
 +// the up direction of ggml_cuda_ar_allreduce_host_sum as kernel stores into host-mapped memory.
 +// The copy engine of a device runs one copy at a time, so D2H copies would not overlap with the H2D copies of the sum.
 +static __global__ void ggml_cuda_ar_store_kernel(const float * src, float * host, const int count) {
@@ -256,10 +260,11 @@ index 2c7bfc3..4459343 100644
 +    __threadfence_system();
 +}
 +
- static constexpr int GGML_CUDA_AR_POOL_SIZE = 2;
++static constexpr int GGML_CUDA_AR_POOL_SIZE = 8;
  
  // Maximum chunk size (bytes per GPU) handled by one chunked kernel launch.
-@@ -302,6 +466,112 @@ struct ggml_cuda_ar_host_mapping {
+ // Larger tensors are reduced by issuing multiple chunked launches.
+@@ -302,6 +467,112 @@ struct ggml_cuda_ar_host_mapping {
      }
  };
  
@@ -372,7 +377,7 @@ index 2c7bfc3..4459343 100644
  struct ggml_cuda_ar_pipeline {
      int      n_devices;
      int      devices[GGML_CUDA_MAX_DEVICES];
-@@ -337,10 +607,22 @@ struct ggml_cuda_ar_pipeline {
+@@ -337,10 +608,22 @@ struct ggml_cuda_ar_pipeline {
      // memory; CPU never reads/writes -- only the kernel and cudaMemset.
      // Use ggml_cuda_ar_arrival_ptr() to index.
      ggml_cuda_ar_host_mapping arrival;
@@ -395,7 +400,7 @@ index 2c7bfc3..4459343 100644
  static int * ggml_cuda_ar_arrival_ptr(const ggml_cuda_ar_pipeline * p, int slot, int rank) {
      const size_t offset = ((size_t)slot * p->n_devices + rank) *
                            GGML_CUDA_AR_KERNEL_BLOCKS * GGML_CUDA_AR_ARRIVAL_STRIDE;
-@@ -401,20 +683,20 @@ static void ggml_cuda_ar_wait_for_compute(
+@@ -401,20 +684,20 @@ static void ggml_cuda_ar_wait_for_compute(
  
  ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n_devices) {
  
@@ -427,7 +432,7 @@ index 2c7bfc3..4459343 100644
              return nullptr;
          }
      }
-@@ -435,6 +717,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -435,6 +718,10 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
      // ne).  Set GGML_CUDA_AR_BF16_THRESHOLD=0 to disable, or to a larger
      // byte threshold to opt out for small tensors.
      p->bf16_threshold   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_BF16_THRESHOLD", 1);
@@ -438,7 +443,7 @@ index 2c7bfc3..4459343 100644
      for (size_t i = 0; i < n_devices; ++i) {
          p->devices[i] = devices[i];
      }
-@@ -518,7 +804,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -518,7 +805,9 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
      // largest tensor we accept on this path (GGML_CUDA_AR_COPY_MAX_BYTES).
      // dev_tmp is single-buffered; cross-AR safety is enforced by an explicit
      // cross-stream wait in copy_impl on the prior AR's add_kernel-done event.
@@ -449,7 +454,7 @@ index 2c7bfc3..4459343 100644
          ggml_cuda_set_device(p->devices[i]);
          if (p->host_large[i].alloc(p->copy_bytes) != cudaSuccess) {
              GGML_LOG_ERROR("%s: alloc for large staging failed (%zu bytes)\n",
-@@ -536,7 +824,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+@@ -536,7 +825,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
  
      GGML_LOG_INFO("%s: initialized AllReduce pipeline: %zu GPUs, "
                    "%zu KB chunked kernel staging + %zu MB copy-engine staging per GPU\n",
@@ -458,7 +463,7 @@ index 2c7bfc3..4459343 100644
  
      return p;
  }
-@@ -554,6 +842,22 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+@@ -554,6 +843,22 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
          }
      }
  
@@ -481,7 +486,7 @@ index 2c7bfc3..4459343 100644
      for (int i = 0; i < p->n_devices; ++i) {
          p->host_buf[i].free();
          p->host_large[i].free();
-@@ -747,6 +1051,124 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
+@@ -747,6 +1052,124 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
      return ok;
  }
  
@@ -606,7 +611,7 @@ index 2c7bfc3..4459343 100644
  bool ggml_cuda_ar_allreduce(
          ggml_cuda_ar_pipeline * p,
          ggml_backend_t        * backends,
-@@ -754,7 +1176,7 @@ bool ggml_cuda_ar_allreduce(
+@@ -754,7 +1177,7 @@ bool ggml_cuda_ar_allreduce(
      GGML_ASSERT(p != nullptr);
  
      const int n = p->n_devices;
@@ -615,7 +620,7 @@ index 2c7bfc3..4459343 100644
  
      const ggml_type input_type = tensors[0]->type;
      GGML_ASSERT(input_type == GGML_TYPE_F32 || input_type == GGML_TYPE_F16 || input_type == GGML_TYPE_BF16);
-@@ -783,10 +1205,21 @@ bool ggml_cuda_ar_allreduce(
+@@ -783,10 +1206,21 @@ bool ggml_cuda_ar_allreduce(
          compute_flag[i] = (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
      }
  
@@ -637,7 +642,7 @@ index 2c7bfc3..4459343 100644
          p->copy_threshold > 0 &&
          nbytes >= p->copy_threshold;
  
-@@ -907,6 +1340,11 @@ bool ggml_cuda_ar_allreduce(
+@@ -907,6 +1341,11 @@ bool ggml_cuda_ar_allreduce(
              const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
              const bool last_chunk = chunk_start + (int64_t) chunk_elems == ne;
  
@@ -649,7 +654,7 @@ index 2c7bfc3..4459343 100644
              for (int i = 0; i < n; ++i) {
                  const int peer = 1 - i;  // valid for n == 2 only
                  ggml_cuda_set_device(p->devices[i]);
-@@ -924,15 +1362,27 @@ bool ggml_cuda_ar_allreduce(
+@@ -924,15 +1363,27 @@ bool ggml_cuda_ar_allreduce(
                  }
  
  #define LAUNCH_AR_KERNEL(T_dst, T_wire) \

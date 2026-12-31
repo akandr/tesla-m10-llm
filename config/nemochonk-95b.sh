@@ -31,6 +31,7 @@ export LLAMA_MOE_HOT_IDS_FIRST=384         # routing first, so that the uploads 
 export GGML_SCHED_EARLY_COPY=11            # upload while the GPUs compute
 export GGML_META_FAST_HOST_INPUT=1         # host inputs without a stream synchronisation
 export GGML_CUDA_HOST_MMAP=4               # 4 threads fault in the pinned memory
+export LLAMA_MOE_DOWN_COLS=1               # down experts by columns, the columns of zero inputs are not read
 
 # attention over a deep context
 export GGML_CUDA_FATTN_TILE_SPARSE_RATIO=4 # skip the keys that the indexer did not select

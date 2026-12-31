@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 23:22:32 +0100
+Date: Thu, 31 Dec 2026 04:12:25 +0100
 Subject: [PATCH] llama: keep a hot set of experts on the GPUs
 
 A third of the experts receives three quarters of the calls. Their copies
@@ -11,11 +11,14 @@ Assisted-by: Claude:claude-fable-5-2
 Assisted-by: Claude:claude-opus-5-6
 Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
- src/llama-context.cpp |  39 +++++-
- src/llama-graph.cpp   | 121 ++++++++++++++++-
- src/llama-model.cpp   | 292 ++++++++++++++++++++++++++++++++++++++++++
- src/llama-model.h     |  26 ++++
- 4 files changed, 471 insertions(+), 7 deletions(-)
+ src/llama-context.cpp    |  39 +++++-
+ src/llama-graph.cpp      | 127 ++++++++++++++++-
+ src/llama-graph.h        |   4 +
+ src/llama-model.cpp      | 292 +++++++++++++++++++++++++++++++++++++++
+ src/llama-model.h        |  26 ++++
+ src/models/laguna.cpp    |  19 +--
+ src/models/nemochonk.cpp |   7 +
+ 7 files changed, 498 insertions(+), 16 deletions(-)
 
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 index 53b40d6..d6529ad 100644
@@ -104,7 +107,7 @@ index 53b40d6..d6529ad 100644
          if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
              ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index b77ba22..116d084 100644
+index b77ba22..2b50615 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -2007,16 +2007,24 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
@@ -160,7 +163,7 @@ index b77ba22..116d084 100644
  ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * cur,
           ggml_tensor * gate_inp,
-@@ -2785,7 +2813,96 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2785,7 +2813,102 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          return experts;
      };
  
@@ -177,6 +180,9 @@ index b77ba22..116d084 100644
 +        get_weight_scale(up_exps) == nullptr && get_input_scale(up_exps) == nullptr &&
 +        get_weight_scale(down_exps) == nullptr && get_input_scale(down_exps) == nullptr &&
 +        !(hdmd != nullptr && (hdmd->rot.count(up_exps) > 0 || hdmd->rot.count(down_exps) > 0));
++
++    ggml_tensor * side = moe_side;
++    moe_side = nullptr;
 +
 +    ggml_tensor * experts = nullptr;
 +    if (use_hot) {
@@ -238,6 +244,9 @@ index b77ba22..116d084 100644
 +            experts = weighted_sum(experts);
 +        }
 +        ggml_build_forward_expand(gf, experts);
++        if (side != nullptr) {
++            ggml_build_forward_expand(gf, side);
++        }
 +
 +        if (cpu_ids == nullptr) {
 +            cpu_ids = ggml_map_custom1(ctx0, ids, llama_moe_hot_host_ids, 1, &model.moe_hot[il]);
@@ -258,6 +267,21 @@ index b77ba22..116d084 100644
          build_experts(cur, selected_experts, nullptr, true) :
          moe_cache->build_experts(*this, cache, cur, selected_experts,
                  [](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data) {
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 4b4ab83..4c9acd2 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -1199,6 +1199,10 @@ struct llm_graph_context {
+     ggml_context * ctx0 = nullptr;
+     ggml_cgraph  * gf   = nullptr;
+ 
++    // Work of the next build_moe_ffn that does not depend on its result, such as a shared expert. With LLAMA_MOE_HOT the
++    // devices compute it before they wait for the experts of the host.
++    mutable ggml_tensor * moe_side = nullptr;
++
+     llm_graph_context(const llm_graph_params & params);
+     virtual ~llm_graph_context() = default;
+ 
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
 index 7ba3a35..9cc12d6 100644
 --- a/src/llama-model.cpp
@@ -616,3 +640,58 @@ index 39844ad..b091ecb 100644
      // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
      void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
  
+diff --git a/src/models/laguna.cpp b/src/models/laguna.cpp
+index 07b5f5a..0a424a5 100644
+--- a/src/models/laguna.cpp
++++ b/src/models/laguna.cpp
+@@ -268,6 +268,16 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
+         cb(cur, "ffn_norm", il);
+ 
+         if ((uint32_t)il >= hparams.n_layer_dense_lead) {
++            // Always-on shared expert, summed in parallel.
++            ggml_tensor * ffn_shexp = build_ffn(cur,
++                    model.layers[il].ffn_up_shexp,   NULL,
++                    model.layers[il].ffn_gate_shexp, NULL,
++                    model.layers[il].ffn_down_shexp, NULL,
++                    NULL,
++                    LLM_FFN_SILU, LLM_FFN_PAR, il);
++            cb(ffn_shexp, "ffn_shexp", il);
++            moe_side = ffn_shexp;
++
+             // MoE: sigmoid routing + score-correction bias + sum-norm +
+             // routed_scaling_factor (all handled by build_moe_ffn).
+             ggml_tensor * moe_out = build_moe_ffn(cur,
+@@ -284,15 +294,6 @@ llama_model_laguna::graph::graph(const llm_graph_params & params) : llm_graph_co
+                     il);
+             cb(moe_out, "ffn_moe_out", il);
+ 
+-            // Always-on shared expert, summed in parallel.
+-            ggml_tensor * ffn_shexp = build_ffn(cur,
+-                    model.layers[il].ffn_up_shexp,   NULL,
+-                    model.layers[il].ffn_gate_shexp, NULL,
+-                    model.layers[il].ffn_down_shexp, NULL,
+-                    NULL,
+-                    LLM_FFN_SILU, LLM_FFN_PAR, il);
+-            cb(ffn_shexp, "ffn_shexp", il);
+-
+             cur = ggml_add(ctx0, moe_out, ffn_shexp);
+             cb(cur, "ffn_out", il);
+         } else {
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index f5f0dea..8c9086c 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -354,6 +354,13 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+     const auto & l = model.layers[il];
+     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
+     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
++    auto * shared = build_ffn(x,
++            l.ffn_up_shexp,   nullptr,
++            nullptr,          nullptr,
++            l.ffn_down_shexp, nullptr,
++            nullptr,
++            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
++    moe_side = shared;
+     latent = build_moe_ffn(latent,
+             l.ffn_gate_inp,
+             l.ffn_up_exps,

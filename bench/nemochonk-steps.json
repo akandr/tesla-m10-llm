@@ -141,5 +141,11 @@
    "LLAMA_ROUTER_BF16": 1
   },
   "args": "--fit off -lm dio -t 4 -ngl 99 -sm tensor -m {models}/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf -c 65536 --spec-type draft-mtp --spec-draft-n-max 1 -b 4096 -ub 2048 --spec-draft-n-ubatch 512 -ot 'blk[.][0-9]+[.]ffn_(up_exps|down_exps|gate_inp)[.]weight=CPU'"
+ },
+ "11 zeros skipped, longer queue": {
+  "base": "10 routers as BF16, experts of the draft",
+  "env": {
+   "LLAMA_MOE_DOWN_COLS": 1
+  }
  }
 }

@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
-Date: Wed, 30 Dec 2026 23:22:32 +0100
+Date: Thu, 31 Dec 2026 04:12:25 +0100
 Subject: [PATCH] llama: compute the MTP block for output rows only
 
 The draft context needs keys and values of every token and the output of
@@ -11,9 +11,9 @@ Assisted-by: Claude:claude-fable-5-2
 Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
 ---
  src/llama-graph.cpp      | 21 ++++++++--
- src/models/models.h      |  9 +++--
- src/models/nemochonk.cpp | 82 +++++++++++++++++++++++++++++++++-------
- 3 files changed, 93 insertions(+), 19 deletions(-)
+ src/models/models.h      |  9 ++--
+ src/models/nemochonk.cpp | 88 +++++++++++++++++++++++++++++++---------
+ 3 files changed, 93 insertions(+), 25 deletions(-)
 
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index 9a0e00d..b77ba22 100644
@@ -101,7 +101,7 @@ index a13e875..d744c12 100644
      };
  };
 diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
-index 9734d25..b68b5a6 100644
+index 9734d25..f5f0dea 100644
 --- a/src/models/nemochonk.cpp
 +++ b/src/models/nemochonk.cpp
 @@ -220,8 +220,13 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
@@ -180,7 +180,16 @@ index 9734d25..b68b5a6 100644
      auto * top_k = build_indexer_top_k(inp, x, il);
      return build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il, nullptr, top_k);
  }
-@@ -341,7 +375,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+@@ -332,16 +366,11 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
+             (llama_expert_gating_func_type) hparams.expert_gating_func,
+             il, logits);
+     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
+-    auto * shared = build_ffn(x,
+-            l.ffn_up_shexp,   nullptr,
+-            nullptr,          nullptr,
+-            l.ffn_down_shexp, nullptr,
+-            nullptr,
+-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
      return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
  }
  
@@ -190,7 +199,7 @@ index 9734d25..b68b5a6 100644
      const auto & l = model.layers[il];
      const auto * cache = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
      const auto * attn = inp->get_attn();
-@@ -353,21 +388,28 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
+@@ -353,21 +382,28 @@ ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_
      k = ggml_reshape_3d(ctx0, k, dim, 1, n_tokens);
      ggml_build_forward_expand(gf, cache->cpy_k(ctx0, k, attn->get_k_idxs(), il));
  
@@ -224,7 +233,7 @@ index 9734d25..b68b5a6 100644
      cb(scores, "indexer_score", il);
      auto * indices = ggml_top_k(ctx0, scores, hparams.indexer_top_k);
      cb(indices, "indexer_top_k", il);
-@@ -391,7 +433,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -391,7 +427,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
      auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
  
@@ -240,7 +249,7 @@ index 9734d25..b68b5a6 100644
          return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
                  width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
      };
-@@ -399,6 +449,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -399,6 +443,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
      auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
      auto * value = part(h*d*(1 + r), v, r);
      auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
@@ -248,7 +257,7 @@ index 9734d25..b68b5a6 100644
      auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
      g = ggml_mul(ctx0, g, l.ssm_a);
      if (hparams.ssm_decay_min < 0.0f) {
-@@ -419,7 +470,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+@@ -419,7 +464,12 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
              ggml_reshape_4d(ctx0, value, d, h, t*r, s),
              ggml_reshape_4d(ctx0, g,     1, h, t*r, s),
              ggml_reshape_4d(ctx0, beta,  1, h, t*r, s), state, il);

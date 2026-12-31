@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 04:12:26 +0100
+Subject: [PATCH] llama: store the down experts by columns
+
+The experts in host memory are rewritten in place after loading, so the
+layout costs no memory.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ src/llama-graph.cpp | 12 ++++---
+ src/llama-model.cpp | 76 +++++++++++++++++++++++++++++++++++++++++++--
+ src/llama-model.h   |  3 ++
+ 3 files changed, 85 insertions(+), 6 deletions(-)
+
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 2b50615..6ed6661 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2007,15 +2007,18 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+     ggml_tensor * x_s = get_input_scale(w);
+     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
+     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
++    ggml_tensor * cols = il >= 0 && (size_t) il < model.down_cols.size() && w == model.layers[il].ffn_down_exps ? model.down_cols[il] : nullptr;
++    GGML_ASSERT(cols == nullptr || (w_s == nullptr && x_s == nullptr && moe_cache == nullptr));
+     // the copies of LLAMA_MOE_HOT are selected by their slots, as the experts in the MoE cache are
+     ggml_tensor * hot = nullptr;
+     if (slots != nullptr && cached && moe_cache == nullptr && il >= 0 && (size_t) il < model.moe_hot.size()) {
+-        const auto it = model.moe_hot[il].experts.find(w);
++        const auto it = model.moe_hot[il].experts.find(cols != nullptr ? cols : w);
+         hot = it != model.moe_hot[il].experts.end() ? it->second : nullptr;
+         GGML_ASSERT(hot != nullptr && w_s == nullptr && x_s == nullptr);
+     }
+     // the experts in the MoE cache are selected by their slots
+-    ggml_tensor * res = slots == nullptr ?
++    ggml_tensor * res = cols != nullptr ? ggml_mul_mat_id_cols(ctx0, hot != nullptr ? hot : cols, cur_mm, slots == nullptr ? ids : slots) :
++        slots == nullptr ?
+         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
+         hot  != nullptr ? ggml_mul_mat_id_ext(ctx0, hot, cur_mm, slots, nullptr, nullptr) :
+         ggml_mul_mat_id_ext(ctx0, cached ? moe_cache->get_experts(w, il) : w, cur_mm, slots,
+@@ -2816,11 +2819,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // LLAMA_MOE_HOT: the copies on the devices for the experts that have one, the host experts for the others
+     // a layer has up and gate experts, or gate_up experts: every one it has needs a copy
+     auto moe_hot_has = [&](const ggml_tensor * w) {
+-        return w == nullptr || (il >= 0 && (size_t) il < model.moe_hot.size() && model.moe_hot[il].experts.count(w) > 0);
++        const bool in_cols = w != nullptr && w == down_exps && il >= 0 && (size_t) il < model.down_cols.size() && model.down_cols[il] != nullptr;
++        return w == nullptr || (il >= 0 && (size_t) il < model.moe_hot.size() && model.moe_hot[il].experts.count(in_cols ? model.down_cols[il] : w) > 0);
+     };
+     static const int64_t moe_hot_max = getenv("LLAMA_MOE_HOT_MAX_TOKENS") ? atoll(getenv("LLAMA_MOE_HOT_MAX_TOKENS")) : INT64_MAX;
+     const bool use_hot = moe_cache == nullptr && il >= 0 && (size_t) il < model.moe_hot.size() && model.moe_hot[il].slot_map != nullptr &&
+-        moe_hot_has(up_exps) && moe_hot_has(gate_exps) && moe_hot_has(gate_up_exps) && model.moe_hot[il].experts.count(down_exps) > 0 &&
++        moe_hot_has(up_exps) && moe_hot_has(gate_exps) && moe_hot_has(gate_up_exps) && moe_hot_has(down_exps) &&
+         n_tokens >= 1 && n_tokens <= moe_hot_max && loras->empty() && !weight_before_ffn &&
+         get_weight_scale(up_exps) == nullptr && get_input_scale(up_exps) == nullptr &&
+         get_weight_scale(down_exps) == nullptr && get_input_scale(down_exps) == nullptr &&
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 9cc12d6..d377baa 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -22,6 +22,7 @@
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cfloat>
+ #include <cstdint>
+@@ -36,6 +37,7 @@
+ #include <sstream>
+ #include <stdexcept>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
+@@ -537,6 +539,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     static const std::regex pattern_ffn_gate_bias     ("blk\\.\\d*\\.ffn_gate(_exps)?.bias");
+     static const std::regex pattern_ffn_gate_up_weight("blk\\.\\d*\\.ffn_gate_up(_exps)?.weight");
+     static const std::regex pattern_ffn_down_weight   ("blk\\.\\d*\\.ffn_down(_exps)?.weight");
++    static const std::regex pattern_ffn_down_cols     ("blk\\.\\d*\\.ffn_down_exps\\.cols"); // see load_tensors_down_cols
+     static const std::regex pattern_ffn_down_bias         ("blk\\.\\d*\\.ffn_down.bias");
+     static const std::regex pattern_ffn_down_hdmd_signs   ("blk\\.\\d*\\.ffn_down\\.hadamard_signs"); // see load_tensors_hadamard
+     static const std::regex pattern_mixer_hdmd_signs      ("blk\\.\\d*\\.(attn_output|ssm_out)\\.hadamard_signs");
+@@ -727,7 +730,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             // The delta-net mixers are split by groups. An attention layer has one KV head: its Q heads are split and
+             // K, V, their cache and the indexer are whole on every device. The hyper connections and the latent
+             // projections run whole on every device.
+-            static const std::regex pattern_split("blk\\.\\d*\\.ffn_(up|down)(_exps|_shexp)?\\.weight|output\\.weight");
++            static const std::regex pattern_split("blk\\.\\d*\\.ffn_(up|down)(_exps|_shexp)?\\.weight|blk\\.\\d*\\.ffn_down_exps\\.cols|output\\.weight");
+             if (nc_gdn_tensor) {
+                 // each device holds the same groups in every tensor of the mixer
+                 if (name_ends_with(".attn_output.weight")) {
+@@ -845,6 +848,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+         if (std::regex_match(tensor_name, pattern_ffn_down_weight)) {
+             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down.weight", "ffn_down_exps.weight");
+         }
++        if (std::regex_match(tensor_name, pattern_ffn_down_cols)) {
++            return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down.weight", "ffn_down_exps.weight");
++        }
+         if (std::regex_match(tensor_name, pattern_ffn_down_bias)) {
+             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+         }
+@@ -1276,6 +1282,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_down_weight) ||
++                std::regex_match(tensor_name, pattern_ffn_down_cols) ||
+                 std::regex_match(tensor_name, pattern_ffn_down_hdmd_signs) ||
+                 std::regex_match(tensor_name, pattern_ffn_up_shexp_weight) ||
+                 std::regex_match(tensor_name, pattern_ffn_gate_shexp_weight) ||
+@@ -2486,6 +2493,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
+     load_tensors_router_bf16();
++    load_tensors_down_cols();
+     load_tensors_moe_hot();
+ 
+     return true;
+@@ -2654,6 +2662,70 @@ void llama_model_base::load_tensors_router_bf16() {
+     LLAMA_LOG_INFO("%s: %zu routers copied to the devices, %zu of them as BF16\n", __func__, n_all, n_bf16);
+ }
+ 
++// LLAMA_MOE_DOWN_COLS=1: the down experts in host memory are rewritten by columns, in place. Their input is a squared
++// ReLU with 83% zeros in NemoChonk, and ggml_mul_mat_id_cols reads the columns of the other inputs only.
++void llama_model_base::load_tensors_down_cols() {
++    const char * env = getenv("LLAMA_MOE_DOWN_COLS");
++    if (env == nullptr || atoi(env) == 0) {
++        return;
++    }
++    if (!pimpl->mappings.empty()) {
++        LLAMA_LOG_WARN("%s: LLAMA_MOE_DOWN_COLS needs a load mode without mmap, ignored\n", __func__);
++        return;
++    }
++    const int64_t t_start_us = ggml_time_us();
++    down_cols.assign(layers.size(), nullptr);
++
++    ggml_init_params params = {
++        /*.mem_size   =*/ layers.size()*ggml_tensor_overhead(),
++        /*.mem_buffer =*/ NULL,
++        /*.no_alloc   =*/ true,
++    };
++    ggml_context_ptr ctx { ggml_init(params) };
++    std::vector<std::pair<uint8_t *, size_t>> experts; // data, bytes
++    int64_t n_in  = 0;
++    int64_t n_out = 0;
++    for (size_t il = 0; il < layers.size(); ++il) {
++        ggml_tensor * w = layers[il].ffn_down_exps;
++        if (w == nullptr || w->type != GGML_TYPE_MXFP4 || w->buffer == nullptr || w->data == nullptr || !ggml_backend_buffer_is_host(w->buffer) ||
++                w->ne[0] % 32 != 0 || w->ne[1] % 256 != 0 || (n_in != 0 && (w->ne[0] != n_in || w->ne[1] != n_out))) {
++            continue;
++        }
++        n_in  = w->ne[0];
++        n_out = w->ne[1];
++        ggml_tensor * cols = ggml_new_tensor_3d(ctx.get(), w->type, n_out, n_in, w->ne[2]);
++        GGML_ASSERT(ggml_nbytes(cols) == ggml_nbytes(w));
++        std::string name = w->name;
++        const size_t pos = name.rfind(".weight");
++        GGML_ASSERT(pos != std::string::npos);
++        ggml_set_name(cols, (name.substr(0, pos) + ".cols").c_str());
++        cols->buffer = w->buffer;
++        cols->data   = w->data;
++        for (int64_t e = 0; e < w->ne[2]; ++e) {
++            experts.emplace_back((uint8_t *) w->data + e*w->nb[2], w->nb[2]);
++        }
++        down_cols[il] = cols;
++    }
++
++    std::atomic<size_t> next { 0 };
++    std::vector<std::thread> workers;
++    for (unsigned t = 0; t < std::max(1u, std::thread::hardware_concurrency()); ++t) {
++        workers.emplace_back([&]() {
++            std::vector<uint8_t> tmp;
++            for (size_t i = next++; i < experts.size(); i = next++) {
++                tmp.resize(experts[i].second);
++                ggml_mul_mat_id_cols_pack(experts[i].first, n_in, n_out, tmp.data());
++                memcpy(experts[i].first, tmp.data(), tmp.size());
++            }
++        });
++    }
++    for (auto & worker : workers) {
++        worker.join();
++    }
++    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::vector<ggml_backend_buffer_ptr>());
++    LLAMA_LOG_INFO("%s: %zu experts rewritten by columns in %.1f s\n", __func__, experts.size(), (ggml_time_us() - t_start_us)/1e6);
++}
++
+ // LLAMA_MOE_HOT=file: lines "layer e e e ...". The listed experts of a layer whose experts are in host memory
+ // are copied to the buffer type of the router. Small batches read them there and compute the other experts on the CPU.
+ void llama_model_base::load_tensors_moe_hot() {
+@@ -2692,7 +2764,7 @@ void llama_model_base::load_tensors_moe_hot() {
+                 ws[n_weights++] = layer.ffn_gate_exps;
+             }
+         }
+-        ws[n_weights++] = layer.ffn_down_exps;
++        ws[n_weights++] = down_cols.empty() || down_cols[il] == nullptr ? layer.ffn_down_exps : down_cols[il];
+ 
+         // the biases are indexed by expert and stay where they are
+         bool host = router && router->buffer && !ggml_backend_buffer_is_host(router->buffer) &&
+diff --git a/src/llama-model.h b/src/llama-model.h
+index b091ecb..46b5f23 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -854,6 +854,8 @@ struct llama_model {
+     // the graph and the context update the counters and the set of a loaded model
+     mutable std::vector<moe_hot_layer> moe_hot; // by layer, empty if not used
+ 
++    std::vector<ggml_tensor *> down_cols; // by layer, the down experts by columns (LLAMA_MOE_DOWN_COLS), null if by rows
++
+     // LLAMA_MOE_HOT_ADAPT=n: after a batch replace up to n copied experts per layer with host experts that are called more
+     void moe_hot_adapt(ggml_backend_t * backends, size_t n_backends) const;
+     void moe_hot_report() const;
+@@ -1213,6 +1215,7 @@ struct llama_model_base : public llama_model {
+ 
+     // helper: copy the experts listed in the file LLAMA_MOE_HOT to the devices
+     void load_tensors_moe_hot();
++    void load_tensors_down_cols();
+     void load_tensors_router_bf16();
+ 
+     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern

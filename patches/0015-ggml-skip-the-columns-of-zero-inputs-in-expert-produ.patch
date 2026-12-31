@@ -1,0 +1,762 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 04:12:26 +0100
+Subject: [PATCH] ggml: skip the columns of zero inputs in expert products
+
+A squared ReLU leaves 83% of the inputs of a projection at zero. With
+the matrices stored by columns the weights of these inputs are not read.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/include/ggml.h             |  12 ++
+ ggml/src/ggml-backend-meta.cpp  |   7 ++
+ ggml/src/ggml-cpu/ggml-cpu.c    | 104 +++++++++++++++++
+ ggml/src/ggml-cpu/ggml-cpu.cpp  |   3 +
+ ggml/src/ggml-cpu/mxcol.h       | 123 ++++++++++++++++++++
+ ggml/src/ggml-cuda/ggml-cuda.cu |   3 +
+ ggml/src/ggml-cuda/mm.cu        |   8 ++
+ ggml/src/ggml-cuda/mmcol.cu     | 199 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mmcol.cuh    |   5 +
+ ggml/src/ggml-quants.c          |  34 ++++++
+ ggml/src/ggml.c                 |  29 +++++
+ tests/test-backend-ops/gemm.cpp |  54 +++++++++
+ 12 files changed, 581 insertions(+)
+ create mode 100644 ggml/src/ggml-cpu/mxcol.h
+ create mode 100644 ggml/src/ggml-cuda/mmcol.cu
+ create mode 100644 ggml/src/ggml-cuda/mmcol.cuh
+
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 9fa800b..2fc8591 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -1378,6 +1378,18 @@ extern "C" {
+             struct ggml_tensor  * scale_as,
+             struct ggml_tensor  * scale_b);
+ 
++    // ggml_mul_mat_id for an input b with many zeros. as [n_out, n_in, n_as] holds the matrices by columns, so that
++    // the columns of zero inputs are skipped. MXFP4 on CPU and CUDA only, in groups of 32 columns with H = n_out/2:
++    //   2*H scales, then 32 columns of H bytes, output m in the low and output H + m in the high nibble of byte m
++    GGML_API struct ggml_tensor * ggml_mul_mat_id_cols(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * as,
++            struct ggml_tensor  * b,
++            struct ggml_tensor  * ids);
++    GGML_API bool ggml_mul_mat_id_is_cols(const struct ggml_tensor * op);
++    // rewrites one MXFP4 matrix of n_out rows by columns
++    GGML_API void ggml_mul_mat_id_cols_pack(const void * rows, int64_t n_in, int64_t n_out, void * cols);
++
+     // A: m columns, n rows,
+     // B: p columns, n rows,
+     // result is m columns, p rows
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index ec56246..774e52e 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -840,6 +840,13 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+     };
+ 
+     auto handle_mul_mat = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
++        // matrices by columns: ne[1] of src0 are the inputs
++        if (ggml_mul_mat_id_is_cols(tensor) && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1) {
++            ggml_backend_meta_split_state ss_in = src_ss[0];
++            ss_in.axis = GGML_BACKEND_SPLIT_AXIS_0;
++            GGML_ASSERT(split_states_equal(ss_in, src_ss[1]));
++            return {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
++        }
+         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, {0}, {1}, 1};
+         }
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc1a349..9aedc02 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -5,6 +5,7 @@
+ #include "ggml-backend.h"
+ #include "traits.h"
+ #include "ggml-cpu-impl.h"
++#include "mxcol.h"
+ #include "ggml-impl.h"
+ #include "quants.h"
+ #include "ggml-threading.h"
+@@ -1730,6 +1731,100 @@ static void ggml_compute_forward_mul_mat_id_scale(
+     }
+ }
+ 
++// The outputs of all calls form one row of 64-output lines. Each thread takes a contiguous part of it, so a layer
++// with fewer calls than threads still keeps every thread busy.
++static size_t ggml_mul_mat_id_cols_wsize(const struct ggml_tensor * dst) {
++    const size_t size_y     = ggml_row_size(GGML_TYPE_Q8_0, ggml_nelements(dst->src[1]));
++    const size_t size_calls = ggml_nelements(dst->src[2])*2*sizeof(int32_t);
++    return 64 + GGML_PAD(size_y, 64) + size_calls;
++}
++
++static void ggml_compute_forward_mul_mat_id_cols(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
++#ifdef GGML_MXCOL
++    const struct ggml_tensor * src0 = dst->src[0];
++    const struct ggml_tensor * src1 = dst->src[1];
++    const struct ggml_tensor * ids  = dst->src[2];
++
++    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(params->wsize >= ggml_mul_mat_id_cols_wsize(dst));
++
++    const int     ith    = params->ith;
++    const int     nth    = params->nth;
++    const int64_t n_out  = dst->ne[0];
++    const int64_t n_in   = src1->ne[0];
++    const int64_t n_used = ids->ne[0];
++    const int64_t n_rows = ids->ne[1];
++    const size_t  size_y = ggml_row_size(GGML_TYPE_Q8_0, n_in);
++
++    char    * y_all = (char *) GGML_PAD((uintptr_t) params->wdata, 64);
++    int32_t * calls = (int32_t *) GGML_PAD((uintptr_t) y_all + size_y*src1->ne[1]*src1->ne[2], 64); // pairs (used, row)
++
++    const bool one_to_one = src1->ne[1] == n_used;
++
++    if (ith == 0) {
++        int32_t n = 0;
++        for (int64_t r = 0; r < n_rows; r++) {
++            for (int64_t u = 0; u < n_used; u++) {
++                const int32_t e = *(const int32_t *) ((const char *) ids->data + r*ids->nb[1] + u*ids->nb[0]);
++                GGML_ASSERT(e >= -1 && e < src0->ne[2]);
++                if (e == -1) {
++                    memset((char *) dst->data + u*dst->nb[1] + r*dst->nb[2], 0, n_out*sizeof(float));
++                    continue;
++                }
++                calls[2*n]     = (int32_t) u;
++                calls[2*n + 1] = (int32_t) r;
++                n++;
++            }
++        }
++        atomic_store_explicit(&params->threadpool->current_chunk, n, memory_order_relaxed);
++    }
++    ggml_barrier(params->threadpool);
++    const int64_t n_calls = atomic_load_explicit(&params->threadpool->current_chunk, memory_order_relaxed);
++    if (n_calls == 0) {
++        return;
++    }
++
++    // quantize the inputs that are used, whole blocks per thread
++    const ggml_from_float_t from_float = type_traits_cpu[GGML_TYPE_Q8_0].from_float;
++    {
++        const int64_t nb  = n_in/32;
++        const int64_t all = n_calls*nb;
++        for (int64_t k = all*ith/nth, end = all*(ith + 1)/nth; k < end;) {
++            const int64_t c  = k/nb;
++            const int64_t b0 = k%nb;
++            const int64_t b1 = MIN(nb, b0 + end - k);
++            const int64_t i1 = one_to_one ? calls[2*c] : calls[2*c]%src1->ne[1];
++            const int64_t i2 = calls[2*c + 1];
++            // with a broadcast input several calls share a row of y, they all write the same values
++            from_float((const float *) ((const char *) src1->data + i1*src1->nb[1] + i2*src1->nb[2]) + b0*32,
++                y_all + (i2*src1->ne[1] + i1)*size_y + b0*ggml_type_size(GGML_TYPE_Q8_0), (b1 - b0)*32);
++            k += b1 - b0;
++        }
++    }
++    ggml_barrier(params->threadpool);
++
++    const int64_t half  = n_out/2;
++    const int64_t lines = half/32;
++    const int64_t all   = n_calls*lines;
++    for (int64_t k = all*ith/nth, end = all*(ith + 1)/nth; k < end;) {
++        const int64_t c  = k/lines;
++        const int64_t l0 = k%lines;
++        const int64_t l1 = MIN(lines, l0 + end - k);
++        const int64_t u  = calls[2*c];
++        const int64_t r  = calls[2*c + 1];
++        const int32_t e  = *(const int32_t *) ((const char *) ids->data + r*ids->nb[1] + u*ids->nb[0]);
++        ggml_mxcol_part((const uint8_t *) src0->data + e*src0->nb[2], n_in, half, l0*32, l1*32,
++            (const uint8_t *) y_all + (r*src1->ne[1] + (one_to_one ? u : u%src1->ne[1]))*size_y,
++            (float *) ((char *) dst->data + u*dst->nb[1] + r*dst->nb[2]));
++        k += l1 - l0;
++    }
++#else
++    GGML_UNUSED(params);
++    GGML_UNUSED(dst);
++    GGML_ABORT("the column layout of experts needs AVX2");
++#endif
++}
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1738,6 +1833,11 @@ static void ggml_compute_forward_mul_mat_id(
+     const struct ggml_tensor * src1 = dst->src[1];
+     const struct ggml_tensor * ids = dst->src[2];
+ 
++    if (ggml_mul_mat_id_is_cols(dst)) {
++        ggml_compute_forward_mul_mat_id_cols(params, dst);
++        return;
++    }
++
+     GGML_TENSOR_BINARY_OP_LOCALS
+ 
+     const int ith = params->ith;
+@@ -3093,6 +3193,10 @@ struct ggml_cplan ggml_graph_plan(
+                     } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
++                        if (ggml_mul_mat_id_is_cols(node)) {
++                            cur = ggml_mul_mat_id_cols_wsize(node);
++                            break;
++                        }
+                         cur = 0;
+                         const struct ggml_tensor * src0 = node->src[0];
+                         const struct ggml_tensor * src1 = node->src[1];
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index bd05bfb..fc6f025 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -473,6 +473,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type ||
+                    (src1->type == GGML_TYPE_F16 && ggml_get_type_traits_cpu(src0->type)->vec_dot_type == GGML_TYPE_F32);
+         case GGML_OP_MUL_MAT_ID:
++            if (ggml_mul_mat_id_is_cols(op)) {
++                return src1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_cpu_has_avx2() && ggml_cpu_has_fma();
++            }
+             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                 return false;
+             }
+diff --git a/ggml/src/ggml-cpu/mxcol.h b/ggml/src/ggml-cpu/mxcol.h
+new file mode 100644
+index 0000000..0316237
+--- /dev/null
++++ b/ggml/src/ggml-cpu/mxcol.h
+@@ -0,0 +1,123 @@
++// Product with an MXFP4 matrix stored by columns, see ggml_mul_mat_id_cols. The columns of zero inputs are not read.
++
++#pragma once
++
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++
++#define GGML_MXCOL 1
++
++#include <immintrin.h>
++#include <stdint.h>
++#include <string.h>
++
++// acc[0..7] += scale*dy*sum, scale is a power of two given by its E8M0 byte
++static inline void ggml_mxcol_add(float * acc, const uint8_t * e, __m256 dy, __m128i sum) {
++    const __m256 s = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *) e)), 23));
++    const __m256 v = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(sum)), dy);
++    _mm256_storeu_ps(acc, _mm256_fmadd_ps(v, s, _mm256_loadu_ps(acc)));
++}
++
++// The outputs [m0, m1) and [H + m0, H + m1) of 2*H, m0 and m1 are multiples of 32.
++// w: the matrix, y: n_in/32 blocks of Q8_0, out: 2*H floats
++static void ggml_mxcol_part(const uint8_t * w, int64_t n_in, int64_t H, int64_t m0, int64_t m1, const uint8_t * y, float * out) {
++    // 2*w and -2*w, a column with a negative input takes the second table
++    static const int8_t kvalues[2][16] = {
++        { 0,  1,  2,  3,  4,  6,  8,  12, 0, -1, -2, -3, -4, -6, -8, -12 },
++        { 0, -1, -2, -3, -4, -6, -8, -12, 0,  1,  2,  3,  4,  6,  8,  12 },
++    };
++    enum { MAX_PAIRS = 10 }; // 10*2*127*12 fits in 16 bits
++
++    const int64_t nb  = n_in/32;
++    const size_t  G   = (size_t) 34*H;
++    const __m256i m4b = _mm256_set1_epi8(0x0f);
++
++    memset(out + m0,     0, (m1 - m0)*sizeof(float));
++    memset(out + H + m0, 0, (m1 - m0)*sizeof(float));
++
++    uint32_t nz_next = 0;
++    for (int64_t b = 0; b < nb; b++) {
++        const uint8_t * yb = y + (size_t) b*34;
++        const int8_t  * a  = (const int8_t *) yb + 2;
++        const uint8_t * g  = w + b*G;
++
++        uint32_t nz = b == 0 ? ~(uint32_t) _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *) a), _mm256_setzero_si256())) : nz_next;
++
++        // the columns of the next block: a column is too short for the hardware prefetcher
++        if (b + 1 < nb) {
++            nz_next = ~(uint32_t) _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *) (a + 34)), _mm256_setzero_si256()));
++            if (nz_next) {
++                for (int64_t o = m0; o < m1; o += 64) {
++                    _mm_prefetch((const char *) g + G + o,     _MM_HINT_T0);
++                    _mm_prefetch((const char *) g + G + H + o, _MM_HINT_T0);
++                }
++            }
++            for (uint32_t m = nz_next; m; m &= m - 1) {
++                const char * c = (const char *) g + G + (size_t) (2 + __builtin_ctz(m))*H;
++                for (int64_t o = m0; o < m1; o += 64) {
++                    _mm_prefetch(c + o, _MM_HINT_T0);
++                }
++            }
++        }
++
++        uint16_t dh;
++        memcpy(&dh, yb, sizeof(dh));
++        const __m256 dy = _mm256_set1_ps(0.5f*_cvtsh_ss(dh));
++
++        while (nz) {
++            const uint8_t * c0[MAX_PAIRS];
++            const uint8_t * c1[MAX_PAIRS];
++            __m256i t0[MAX_PAIRS];
++            __m256i t1[MAX_PAIRS];
++            __m256i ap[MAX_PAIRS];
++            int np = 0;
++            while (nz && np < MAX_PAIRS) {
++                const int i0 = __builtin_ctz(nz);
++                nz &= nz - 1;
++                int i1 = i0;
++                int a1 = 0;
++                if (nz) {
++                    i1 = __builtin_ctz(nz);
++                    nz &= nz - 1;
++                    a1 = a[i1];
++                }
++                const int a0 = a[i0];
++                c0[np] = g + (size_t) (2 + i0)*H;
++                c1[np] = g + (size_t) (2 + i1)*H;
++                t0[np] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues[a0 < 0]));
++                t1[np] = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) kvalues[a1 < 0]));
++                ap[np] = _mm256_set1_epi16((int16_t) ((a0 < 0 ? -a0 : a0) | (a1 < 0 ? -a1 : a1) << 8));
++                np++;
++            }
++
++            for (int64_t o = m0; o < m1; o += 32) {
++                // outputs 0-7 and 16-23, 8-15 and 24-31, the same of the high nibbles
++                __m256i l0 = _mm256_setzero_si256();
++                __m256i l1 = _mm256_setzero_si256();
++                __m256i h0 = _mm256_setzero_si256();
++                __m256i h1 = _mm256_setzero_si256();
++                for (int i = 0; i < np; i++) {
++                    const __m256i q0  = _mm256_loadu_si256((const __m256i *) (c0[i] + o));
++                    const __m256i q1  = _mm256_loadu_si256((const __m256i *) (c1[i] + o));
++                    const __m256i lo0 = _mm256_shuffle_epi8(t0[i], _mm256_and_si256(q0, m4b));
++                    const __m256i lo1 = _mm256_shuffle_epi8(t1[i], _mm256_and_si256(q1, m4b));
++                    const __m256i hi0 = _mm256_shuffle_epi8(t0[i], _mm256_and_si256(_mm256_srli_epi16(q0, 4), m4b));
++                    const __m256i hi1 = _mm256_shuffle_epi8(t1[i], _mm256_and_si256(_mm256_srli_epi16(q1, 4), m4b));
++                    l0 = _mm256_add_epi16(l0, _mm256_maddubs_epi16(ap[i], _mm256_unpacklo_epi8(lo0, lo1)));
++                    l1 = _mm256_add_epi16(l1, _mm256_maddubs_epi16(ap[i], _mm256_unpackhi_epi8(lo0, lo1)));
++                    h0 = _mm256_add_epi16(h0, _mm256_maddubs_epi16(ap[i], _mm256_unpacklo_epi8(hi0, hi1)));
++                    h1 = _mm256_add_epi16(h1, _mm256_maddubs_epi16(ap[i], _mm256_unpackhi_epi8(hi0, hi1)));
++                }
++                ggml_mxcol_add(out + o,          g + o,          dy, _mm256_castsi256_si128(l0));
++                ggml_mxcol_add(out + o + 8,      g + o + 8,      dy, _mm256_castsi256_si128(l1));
++                ggml_mxcol_add(out + o + 16,     g + o + 16,     dy, _mm256_extracti128_si256(l0, 1));
++                ggml_mxcol_add(out + o + 24,     g + o + 24,     dy, _mm256_extracti128_si256(l1, 1));
++                ggml_mxcol_add(out + H + o,      g + H + o,      dy, _mm256_castsi256_si128(h0));
++                ggml_mxcol_add(out + H + o + 8,  g + H + o + 8,  dy, _mm256_castsi256_si128(h1));
++                ggml_mxcol_add(out + H + o + 16, g + H + o + 16, dy, _mm256_extracti128_si256(h0, 1));
++                ggml_mxcol_add(out + H + o + 24, g + H + o + 24, dy, _mm256_extracti128_si256(h1, 1));
++            }
++        }
++    }
++}
++
++#endif
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1961647..1962043 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3874,6 +3874,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             {
+                 struct ggml_tensor * a = op->src[0];
+                 struct ggml_tensor * b = op->src[1];
++                if (ggml_mul_mat_id_is_cols(op)) {
++                    return b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 && ggml_is_contiguous(a) && ggml_is_contiguous(b) && b->ne[0] % 128 == 0;
++                }
+                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
+                     return false; // TODO this could in principle be implemented though currently there is no use case.
+                 }
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index f4a6191..6360875 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -1,3 +1,4 @@
++#include "mmcol.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "mm.cuh"
+@@ -530,6 +531,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+ // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
+ // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+ bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
++    if (ggml_mul_mat_id_is_cols(dst)) {
++        return false;
++    }
+     const ggml_tensor * src0 = dst->src[0];
+     const ggml_tensor * src1 = dst->src[1];
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+@@ -860,6 +864,10 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
+ }
+ 
+ void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    if (ggml_mul_mat_id_is_cols(dst)) {
++        ggml_cuda_mul_mat_id_cols(ctx, dst);
++        return;
++    }
+     const bool scale_folded = dst->op == GGML_OP_MUL_MAT_ID ?
+         ggml_cuda_mul_mat_id(ctx, dst) : ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+     if (ggml_get_src_scale(dst, 0) != nullptr && !scale_folded) {
+diff --git a/ggml/src/ggml-cuda/mmcol.cu b/ggml/src/ggml-cuda/mmcol.cu
+new file mode 100644
+index 0000000..4667eba
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmcol.cu
+@@ -0,0 +1,199 @@
++#include "common-arch.cuh"
++#include "common-context.cuh"
++#include "common-launch.cuh"
++#include "mmcol.cuh"
++
++// Byte j of e as a scale. The smallest scale, 2^-127, becomes 0.
++static __device__ __forceinline__ float e8m0_byte(const uint32_t e, const int j) {
++    return __int_as_float((int) ((j < 3 ? e << (23 - 8*j) : e >> 1) & 0x7F800000));
++}
++
++// 8 weights times 2. The bytes of a are the outputs 0, H, 1, H + 1, those of b the outputs 2, H + 2, 3, H + 3.
++static __device__ __forceinline__ void mxfp4_decode(const uint32_t w, uint32_t & a, uint32_t & b) {
++    const uint32_t mag = w & 0x77777777;
++    const uint32_t sel = ((w & 0x88888888) >> 1) + 0x32103210; // byte i of the positive or byte 4 + i, the negative value
++    const uint32_t p0  = __byte_perm(0x03020100, 0x0c080604, mag);
++    const uint32_t n0  = __byte_perm(0xfdfeff00, 0xf4f8fafc, mag);
++    const uint32_t p1  = __byte_perm(0x03020100, 0x0c080604, mag >> 16);
++    const uint32_t n1  = __byte_perm(0xfdfeff00, 0xf4f8fafc, mag >> 16);
++    a = __byte_perm(p0, n0, sel);
++    b = __byte_perm(p1, n1, sel >> 16);
++}
++
++// Two bytes of v, extended to 16 bits. __byte_perm drops the selector bit that copies the sign.
++template <uint32_t SEL>
++static __device__ __forceinline__ uint32_t sign_extend_2x16(const uint32_t v) {
++    uint32_t r;
++    asm("prmt.b32 %0, %1, 0, %2;" : "=r"(r) : "r"(v), "n"(SEL));
++    return r;
++}
++
++// a += v.h0*x, b += v.h1*x with 16 bit factors. The compiler shifts the upper half down first. Maxwell reads it directly
++// and runs vmad on halves at the rate of an addition, while a shift takes twice as long.
++static __device__ __forceinline__ void mad2(int & a, int & b, const uint32_t v, const int x) {
++    asm("vmad.s32.s32.s32 %0, %1.h0, %2.h0, %0;" : "+r"(a) : "r"(v), "r"(x));
++    asm("vmad.s32.s32.s32 %0, %1.h1, %2.h0, %0;" : "+r"(b) : "r"(v), "r"(x));
++}
++
++// Bytes 0 to 3 of v are the weights of the outputs i, 4 + i, 1 + i and 5 + i.
++static __device__ __forceinline__ void mad4(int * sum, const int i, const uint32_t v, const int x) {
++    mad2(sum[i],     sum[4 + i], sign_extend_2x16<0x9180>(v), x);
++    mad2(sum[1 + i], sum[5 + i], sign_extend_2x16<0xb3a2>(v), x);
++}
++
++// ggml_mul_mat_id_cols for MXFP4. A thread holds W words of a column, 8*W outputs. A warp covers 256*W outputs and
++// the input blocks s, s + S, ... in groups of 4 blocks, and the S warps of a block add their parts.
++// Each thread quantizes 4 of the 128 inputs of a group to 8 bits, in the blocks of 32 of Q8_1. The input of a column is
++// shared with a shuffle.
++template <int S, int W>
++static __global__ void mul_mat_id_cols_mxfp4(
++        const void * vx_ptr, const float * y_ptr, const int32_t * ids_ptr, float * dst_ptr,
++        const int nb, const int half, const uint32_t stride_ids, const uint32_t stride_y1, const uint32_t stride_y2, const int ny1,
++        const uint32_t stride_dst1, const uint32_t stride_dst2) {
++    const uint32_t * __restrict__ vx  = (const uint32_t *) vx_ptr;
++    const float    * __restrict__ vy  = y_ptr;
++    const int32_t  * __restrict__ ids = ids_ptr;
++    float          * __restrict__ dst = dst_ptr;
++    extern __shared__ float part[]; // [S][8*W][32]
++
++    // Integers below 2^22 are kept in the mantissa of 1.5*2^23. A conversion takes four times as long as an addition.
++    constexpr float zero_f = 12582912.0f;
++    constexpr int   zero_i = 0x4B400000;
++
++    const int lane = threadIdx.x;
++    const int warp = threadIdx.y;
++    const int used = blockIdx.y;
++    const int tok  = blockIdx.z;
++    const int word = 32*W*blockIdx.x + lane;
++
++    const int32_t id = ids[tok*stride_ids + used];
++    float acc[8*W] = {0.0f};
++
++    if (id >= 0) {
++        const uint32_t   group = 34*half/4; // words of 32 columns with their scales
++        const float    * y     = vy + tok*stride_y2 + (ny1 > used ? used : used % ny1)*stride_y1 + 4*lane;
++        const uint32_t * x     = vx + (uint32_t) id*nb*group + word;
++
++        for (int b4 = 4*warp; b4 < nb; b4 += 4*S) {
++            const float4 v = *(const float4 *) (y + 32*b4);
++            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
++#pragma unroll
++            for (int o = 1; o < 8; o *= 2) {
++                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
++            }
++            const float dq = amax > 0.0f ? 127.0f/amax : 0.0f;
++            const uint32_t q[4] = {
++                (uint32_t) __float_as_int(v.x*dq + zero_f), (uint32_t) __float_as_int(v.y*dq + zero_f),
++                (uint32_t) __float_as_int(v.z*dq + zero_f), (uint32_t) __float_as_int(v.w*dq + zero_f),
++            };
++            const uint32_t yw = __byte_perm(__byte_perm(q[0], q[1], 0x40), __byte_perm(q[2], q[3], 0x40), 0x5410);
++            uint32_t nz[4]; // inputs 4*i + k that are not zero
++#pragma unroll
++            for (int k = 0; k < 4; ++k) {
++                nz[k] = __ballot_sync(0xffffffffu, q[k] & 0xFF);
++            }
++            // Not unrolled for few tokens: half of the code, and a launch among other kernels takes 1 to 2 us less.
++#pragma unroll (S > 1 ? 1 : 4)
++            for (int i = 0; i < 4; ++i) {
++                const uint32_t * scales  = x + (b4 + i)*group;
++                const char     * columns = (const char *) scales + 2*half;
++                int sum[8*W];
++#pragma unroll
++                for (int j = 0; j < 8*W; ++j) {
++                    sum[j] = zero_i;
++                }
++
++                // bit 8*k + w is input 4*w + k of the block
++                const uint32_t sel = i | (4 + i) << 4;
++                uint32_t m = __byte_perm(__byte_perm(nz[0], nz[1], sel), __byte_perm(nz[2], nz[3], sel), 0x5410);
++                while (m) {
++                    const int bit = 31 - __clz(m);
++                    m ^= 1u << bit;
++                    const uint32_t   ow  = __shfl_sync(0xffffffffu, yw, 8*i + (bit & 7), 32);
++                    const int        a   = (int8_t) (ow >> (bit & 0x18));
++                    const uint32_t   col = (uint32_t) (uint16_t) (4*(bit & 7) + (bit >> 3)) * (uint16_t) half;
++                    const uint32_t * c   = (const uint32_t *) (columns + col);
++#pragma unroll
++                    for (int q = 0; q < W; ++q) {
++                        uint32_t v0, v1;
++                        mxfp4_decode(c[32*q], v0, v1);
++                        mad4(sum + 8*q, 0, v0, a);
++                        mad4(sum + 8*q, 2, v1, a);
++                    }
++                }
++
++                const float dy = (0.5f/127.0f)*__shfl_sync(0xffffffffu, amax, 8*i, 32);
++#pragma unroll
++                for (int q = 0; q < W; ++q) {
++                    const uint32_t e0 = scales[32*q];
++                    const uint32_t e1 = scales[32*q + half/4];
++#pragma unroll
++                    for (int j = 0; j < 4; ++j) {
++                        acc[8*q + j]     += e8m0_byte(e0, j)*(dy*(__int_as_float(sum[8*q + j])     - zero_f));
++                        acc[8*q + 4 + j] += e8m0_byte(e1, j)*(dy*(__int_as_float(sum[8*q + 4 + j]) - zero_f));
++                    }
++                }
++            }
++        }
++        if (S > 1) {
++#pragma unroll
++            for (int j = 0; j < 8*W; ++j) {
++                part[(warp*8*W + j)*32 + lane] = acc[j];
++            }
++            __syncthreads();
++        }
++    }
++    if (warp > 0) {
++        return;
++    }
++    if (S > 1 && id >= 0) {
++#pragma unroll
++        for (int w = 1; w < S; ++w) {
++#pragma unroll
++            for (int j = 0; j < 8*W; ++j) {
++                acc[j] += part[(w*8*W + j)*32 + lane];
++            }
++        }
++    }
++#pragma unroll
++    for (int q = 0; q < W; ++q) {
++        const float * r = acc + 8*q;
++        float       * d = dst + tok*stride_dst2 + used*stride_dst1 + 4*(word + 32*q);
++        *(float4 *) d          = make_float4(r[0], r[1], r[2], r[3]);
++        *(float4 *) (d + half) = make_float4(r[4], r[5], r[6], r[7]);
++    }
++}
++
++template <int W>
++static void mul_mat_id_cols_launch(
++        const void * x, const float * y, const int32_t * ids, float * dst, const int64_t n_out, const int64_t n_used, const int64_t n_tok,
++        const int nb, const uint32_t stride_ids, const uint32_t stride_y1, const uint32_t stride_y2, const int ny1,
++        const uint32_t stride_dst1, const uint32_t stride_dst2, cudaStream_t stream) {
++    // one or two tokens leave most of the GPU idle, so that more warps share a call
++    const int  nwarps = n_tok <= 2 ? 8 : 1;
++    const dim3 block_nums(n_out/(256*W), n_used, n_tok);
++    const dim3 block_dims(32, nwarps);
++    const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, nwarps > 1 ? nwarps*8*W*32*sizeof(float) : 0, stream);
++    ggml_cuda_kernel_launch(nwarps > 1 ? mul_mat_id_cols_mxfp4<8, W> : mul_mat_id_cols_mxfp4<1, W>, launch_params,
++        x, y, ids, dst, nb, (int) (n_out/2), stride_ids, stride_y1, stride_y2, ny1, stride_dst1, stride_dst2);
++}
++
++void ggml_cuda_mul_mat_id_cols(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * src0 = dst->src[0];
++    const ggml_tensor * src1 = dst->src[1];
++    const ggml_tensor * ids  = dst->src[2];
++
++    GGML_ASSERT(src0->type == GGML_TYPE_MXFP4 && ggml_is_contiguous(src0));
++    GGML_ASSERT(src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(src1->nb[0] == sizeof(float) && (uintptr_t) src1->data % sizeof(float4) == 0);
++    const int64_t n_out = src0->ne[0];
++    const int64_t n_in  = src0->ne[1];
++    GGML_ASSERT(n_out % 256 == 0 && n_in % 128 == 0 && n_in == src1->ne[0]);
++
++    // 3 words per thread fill the registers, and a loop over the inputs then serves 768 outputs
++    const auto launch = n_out % 768 == 0 ? mul_mat_id_cols_launch<3> : mul_mat_id_cols_launch<1>;
++    launch(src0->data, (const float *) src1->data, (const int32_t *) ids->data, (float *) dst->data, n_out, dst->ne[1], dst->ne[2],
++        (int) (n_in/32), (uint32_t) (ids->nb[1]/ids->nb[0]), (uint32_t) (src1->nb[1]/sizeof(float)),
++        (uint32_t) (src1->nb[2]/sizeof(float)), (int) src1->ne[1],
++        (uint32_t) (dst->nb[1]/sizeof(float)), (uint32_t) (dst->nb[2]/sizeof(float)), ctx.stream());
++}
+diff --git a/ggml/src/ggml-cuda/mmcol.cuh b/ggml/src/ggml-cuda/mmcol.cuh
+new file mode 100644
+index 0000000..a0619a6
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmcol.cuh
+@@ -0,0 +1,5 @@
++#pragma once
++
++#include "common-context.cuh"
++
++void ggml_cuda_mul_mat_id_cols(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index e19c41c..9d2db63 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -5873,3 +5873,37 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
+ 
+     return true;
+ }
++
++// see ggml_mul_mat_id_cols
++void ggml_mul_mat_id_cols_pack(const void * rows, int64_t n_in, int64_t n_out, void * cols) {
++    GGML_ASSERT(n_in % 32 == 0 && n_out % 32 == 0);
++    const int64_t nb   = n_in/32;
++    const int64_t half = n_out/2;
++
++    for (int64_t b = 0; b < nb; b++) {
++        uint8_t * scales = (uint8_t *) cols + b*34*half;
++        uint8_t * bytes  = scales + 2*half;
++        for (int64_t m = 0; m < half; m += 16) {
++            // nibbles of input i < 16 (r[0]) and 16 + i (r[1]) for 16 outputs in the low and 16 in the high halves
++            uint8_t r[2][16][16];
++            for (int j = 0; j < 16; j++) {
++                const uint8_t * lo = (const uint8_t *) rows + ((m + j)*nb + b)*17;
++                const uint8_t * hi = (const uint8_t *) rows + ((half + m + j)*nb + b)*17;
++                scales[m + j]        = lo[0];
++                scales[half + m + j] = hi[0];
++                for (int i = 0; i < 16; i++) {
++                    r[0][j][i] = (lo[1 + i] & 0x0F) | (hi[1 + i] << 4);
++                    r[1][j][i] = (lo[1 + i] >> 4)   | (hi[1 + i] & 0xF0);
++                }
++            }
++            for (int g = 0; g < 2; g++) {
++                for (int i = 0; i < 16; i++) {
++                    uint8_t * c = bytes + (16*g + i)*half + m;
++                    for (int j = 0; j < 16; j++) {
++                        c[j] = r[g][j][i];
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 9ff564a..c12dd7c 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -3576,6 +3576,35 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
+     return result;
+ }
+ 
++struct ggml_tensor * ggml_mul_mat_id_cols(
++        struct ggml_context * ctx,
++        struct ggml_tensor  * as,
++        struct ggml_tensor  * b,
++        struct ggml_tensor  * ids) {
++    GGML_ASSERT(as->type == GGML_TYPE_MXFP4);
++    GGML_ASSERT(as->ne[0] % 256 == 0 && as->ne[1] % 32 == 0 && as->ne[3] == 1);
++    GGML_ASSERT(as->ne[1] == b->ne[0]);
++    GGML_ASSERT(b->ne[3] == 1);
++    GGML_ASSERT(ids->type == GGML_TYPE_I32);
++    GGML_ASSERT(ids->ne[1] == b->ne[2] && ids->ne[2] == 1 && ids->ne[3] == 1);
++    GGML_ASSERT(ids->ne[0] % b->ne[1] == 0);
++
++    const int64_t ne[4] = { as->ne[0], ids->ne[0], b->ne[2], 1 };
++    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne);
++
++    result->op     = GGML_OP_MUL_MAT_ID;
++    result->src[0] = as;
++    result->src[1] = b;
++    result->src[2] = ids;
++    ggml_set_op_params_i32(result, 4, 1);
++
++    return result;
++}
++
++bool ggml_mul_mat_id_is_cols(const struct ggml_tensor * op) {
++    return op->op == GGML_OP_MUL_MAT_ID && ggml_get_op_params_i32(op, 4) == 1;
++}
++
+ // ggml_out_prod
+ 
+ static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 6cd016d..244b767 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -664,6 +664,50 @@ struct test_mul_mat_id_skip_all : public test_mul_mat_id {
+     }
+ };
+ 
++// ggml_mul_mat_id_cols with 5 of 6 inputs equal to zero
++struct test_mul_mat_id_cols : public test_mul_mat_id {
++    test_mul_mat_id_cols(int n_mats, int n_used, bool b, int64_t m, int64_t n, int64_t k, bool ids_offset, bool skip)
++        : test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, n_mats, n_used, b, m, n, k, 0, ids_offset, skip) {}
++    std::string vars() override { return test_mul_mat_id::vars() + ",cols=1"; }
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, m, k, n_mats);
++        ggml_set_name(as, "as");
++        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats + int(ids_offset), n);
++        ggml_set_name(ids, "ids");
++        ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], ids_offset ? sizeof(int32_t) : 0);
++        ggml_tensor * b = ggml_new_tensor_3d(ctx, type_b, k, this->b ? 1 : n_used, n);
++        ggml_set_name(b, "b");
++        ggml_tensor * out = ggml_mul_mat_id_cols(ctx, as, b, ids);
++        ggml_set_name(out, "out");
++        return out;
++    }
++    void initialize_tensors(ggml_context * ctx) override {
++        init_mul_mat_id_tensors(ctx, n_mats, skip);
++        std::default_random_engine rng(1234);
++        std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
++
++        ggml_tensor * as = ggml_get_tensor(ctx, "as");
++        std::vector<float>   data(m*k);
++        std::vector<uint8_t> rows(as->nb[2]);
++        std::vector<uint8_t> cols(as->nb[2]);
++        for (int i = 0; i < n_mats; i++) {
++            for (float & x : data) {
++                x = uniform(rng);
++            }
++            ggml_quantize_chunk(type_a, data.data(), rows.data(), 0, m, k, nullptr);
++            ggml_mul_mat_id_cols_pack(rows.data(), k, m, cols.data());
++            ggml_backend_tensor_set(as, cols.data(), i*as->nb[2], as->nb[2]);
++        }
++
++        ggml_tensor * b = ggml_get_tensor(ctx, "b");
++        data.resize(ggml_nelements(b));
++        for (float & x : data) {
++            x = rng() % 6 == 0 ? uniform(rng) : 0.0f;
++        }
++        ggml_backend_tensor_set(b, data.data(), 0, ggml_nbytes(b));
++    }
++};
++
+ // FP4 W4A8 path on the MoE path (GGML_PREC_Q8 on src1 disallows 4-bit activations)
+ struct test_mul_mat_id_w4a8 : public test_mul_mat_id {
+     test_mul_mat_id_w4a8(ggml_type type_a = GGML_TYPE_NVFP4, ggml_type type_b = GGML_TYPE_F32,
+@@ -1087,6 +1131,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+     test_cases.emplace_back(new test_mul_mat_id_w4a8(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+     test_cases.emplace_back(new test_mul_mat_id_w4a4(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 32, 32, 256));
+ 
++    for (int64_t m : {256, 512, 768}) {
++        for (int64_t k : {128, 1024}) {
++            for (int64_t n : {1, 2, 3, 33}) {
++                test_cases.emplace_back(new test_mul_mat_id_cols(8, 4, false, m, n, k, false, false));
++                test_cases.emplace_back(new test_mul_mat_id_cols(8, 4, true,  m, n, k, false, true));
++                test_cases.emplace_back(new test_mul_mat_id_cols(8, 8, false, m, n, k, true,  true));
++            }
++        }
++    }
++
+     // small K at batch > 8, e.g. LoRA B matrices with K = rank
+     for (ggml_type type_a : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+         for (int64_t k : {16, 32, 48}) {
