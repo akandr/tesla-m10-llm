@@ -2,9 +2,9 @@
 
 ![Tesla M10 in a desktop case with a printed fan duct](docs/m10-in-case.jpg)
 
-The Tesla M10 is a server card from 2016 with four Maxwell GPUs, 8 GB of memory on each and no fan. This repository has 13 patches for llama.cpp, launch settings and measurements for running current language models on it.
+The Tesla M10 is a server card from 2016 with four Maxwell GPUs, 8 GB of memory on each and no fan. This repository has 16 patches for llama.cpp, launch settings and measurements for running current language models on it.
 
-NemoChonk Nano 95B-A7B is larger than the memory of the card. Over a conversation of 53000 tokens it generates 21 tokens per second and reads prompts at 131. Upstream llama.cpp reaches 6.7 and 27 on the same machine.
+NemoChonk Nano 95B-A7B is larger than the memory of the card. Over a conversation of 53000 tokens it generates 25 tokens per second and reads prompts at 143. Upstream llama.cpp reaches 6.7 and 27 on the same machine.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/models-dark.png">
@@ -13,15 +13,15 @@ NemoChonk Nano 95B-A7B is larger than the memory of the card. Over a conversatio
 
 | Model, file | Context | Upstream, t/s | This repo, t/s | VRAM per GPU | Host RAM |
 |---|---:|---:|---:|---:|---:|
-| [Cascade-3 30B-A3B](https://huggingface.co/bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) Q4_1 | 64k | 14.7 | **55.0** | 5.8 GiB | 1 GiB |
+| [Cascade-3 30B-A3B](https://huggingface.co/bartowski/Nemotron-Labs-Cascade-3-30B-A3B-GGUF) Q4_1 | 64k | 14.7 | **54.9** | 5.8 GiB | 2 GiB |
 | [Flint 1.1 40B-A2.5B](https://huggingface.co/unsloth/flint-v1.1-GGUF) UD-Q4_K_XL | 64k | 13.3 | **35.0** | 7.0 GiB | 1 GiB |
 | [Qwen4 35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) UD-Q4_K_M | 64k | 19.8 | **28.6** | 7.8 GiB | 13 GiB |
-| [NemoChonk Nano 95B-A7B](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF) MXFP4_MOE | 64k | 8.2 | **26.1** | 7.5 GiB | 51 GiB |
+| [NemoChonk Nano 95B-A7B](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF) MXFP4_MOE | 64k | 8.2 | **29.1** | 7.5 GiB | 51 GiB |
 | [Ternary Bonsai 2.5 27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) Q2_0 | 64k | 4.4 | **15.3** | 4.9 GiB | 3 GiB |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) INT4 | 64k | 6.6 | **12.7** | 5.2 GiB | 3 GiB |
 | [Qwen3.8 27B Coder390](https://huggingface.co/nerkyor/Qwen3.8-27B-Coder390-EfficientThink-Opus5.5-GPT6Astra-Grok4.7-DSV4Pro-K3-SFT-RLOO-MTP-DFlash2) Q4 mix | 64k | 9.7 | **12.4** | 7.0 GiB | 3 GiB |
-| [Inkling 2 Mini 26B-A5B](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) UD-Q4_K_M | 32k | 5.1 | **12.4** | 6.8 GiB | 2 GiB |
-| [Laguna S 2.1 118B-A8B](https://huggingface.co/bartowski/Laguna-S-2.1-GGUF) Q4_K_M | 64k | 4.5 | **11.1** | 7.8 GiB | 56 GiB |
+| [Inkling 2 Mini 26B-A5B](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) UD-Q4_K_M | 32k | 5.1 | **12.4** | 6.8 GiB | 3 GiB |
+| [Laguna S 2.1 118B-A8B](https://huggingface.co/bartowski/Laguna-S-2.1-GGUF) Q4_K_M | 64k | 4.5 | **12.1** | 7.8 GiB | 57 GiB |
 
 Generation through `llama-server`, greedy, three coding prompts with 512 new tokens each, on a [Core i7-7700 with DDR4-2400](#hardware). Upstream is commit `e251ff1` with the fastest settings found. This repo runs Flint and Muse Glimmer from files rewritten with `tools/kq32.py` and `tools/kvdup.py`.
 
@@ -44,11 +44,11 @@ The variable `CONTEXT` selects the context size:
 
 | `CONTEXT` | Expert copies on the GPUs | Conversation | Generation, mean | Prompt, mean | VRAM per GPU |
 |---:|---:|---:|---:|---:|---:|
-| 65536 | 4992 | 53000 tokens | 20.9 t/s | 131 t/s | 7.5 GiB |
-| 131072 | 4864 | 121000 tokens | 19.3 t/s | 96 t/s | 7.6 GiB |
-| 262144 | 2688 | 251000 tokens | 15.8 t/s | 80 t/s | 7.4 GiB |
+| 65536 | 4992 | 53000 tokens | 25.3 t/s | 143 t/s | 7.5 GiB |
+| 131072 | 4864 | 121000 tokens | 23.7 t/s | 101 t/s | 7.6 GiB |
+| 262144 | 2688 | 251000 tokens | 20.5 t/s | 84 t/s | 7.4 GiB |
 
-For edits of long files add `--spec-type ngram-mod --spec-ngram-mod-n-max 63 --spec-ngram-mod-n-match 48`. The server then also drafts up to 63 tokens from repeated text in the context. Rewriting a file of 5.5 KB went from 29.5 to 38.9 t/s.
+For edits of long files add `--spec-type ngram-mod --spec-ngram-mod-n-max 63 --spec-ngram-mod-n-match 48`. The server then also drafts up to 63 tokens from repeated text in the context. Rewriting a file of 5.5 KB went from 33.1 to 43.8 t/s.
 
 [`config/llama-swap.yaml`](config/llama-swap.yaml) has entries for six models. The commands of all nine are in [`bench/models.json`](bench/models.json).
 
@@ -87,7 +87,7 @@ LLAMA=build/bin MODELS=/path/to/gguf ../tesla-m10-llm/config/nemochonk-95b.sh --
 | Patch | Change | Effect |
 |---|---|---|
 | 0001, 0002 | Kernels for Maxwell: 1 warp and 4 rows per block, 16-bit products, aligned reads, batched kernels without `dp4a` | Q8_0 weights read at 64 GB/s, before 40 GB/s |
-| 0003 | Reduction over four GPUs without NCCL | 25 µs for 1024 values, before 101 µs |
+| 0003 | Reduction over four GPUs without NCCL, eight of them in flight | 25 µs for 1024 values, before 101 µs |
 | 0004 | Sparse attention kernel | prompt of 55000 tokens at 98 t/s, before 83 t/s |
 | 0005 | Indexer kernels | generation at 242000 tokens of context 13.5 t/s, before 8.9 t/s |
 | 0006 | AVX2 `tanh` for the expert activation | 0.9 ns per value, before 19.7 ns |
@@ -97,6 +97,8 @@ LLAMA=build/bin MODELS=/path/to/gguf ../tesla-m10-llm/config/nemochonk-95b.sh --
 | 0010, 0011 | Smaller buffer for the MTP head, hot set of experts on the GPUs | 32% of the experts on the GPUs serve 76% of the calls |
 | 0012 | Sampling from the candidates that top-k can keep | 0.05 ms per token, before 0.40 ms |
 | 0013 | Tests | |
+| 0014 | The scheduler queues work before it waits for the inputs from the CPU | together with 0003 and 0011 a step takes 58 ms, before 61 ms |
+| 0015, 0016 | Second expert matrix stored by columns, columns of zero inputs skipped | a step takes 61 ms, before 65 ms |
 
 [`patches/README.md`](patches/README.md) lists all switches and the test results.
 
@@ -123,11 +125,11 @@ What limited the speed and what was done about it. Numbers such as 0003 refer to
 
 Most steps were measured with NemoChonk Nano 95B. It uses all four GPUs, the CPU and 51 GiB of host RAM.
 
-The table shows one conversation about C++ code with 10 turns and 31000 tokens. The first line is upstream `e251ff1` with the layer split, `--fit`, the MTP head and `-ub 2048`. The other lines run the patched build and add one change after another. The last two lines were measured with the current patches, the lines before them with the first published version. The sections below also use measurements of earlier builds.
+The table shows one conversation about C++ code with 10 turns and 31000 tokens. The first line is upstream `e251ff1` with the layer split, `--fit`, the MTP head and `-ub 2048`. The other lines run the patched build and add one change after another. The last line was measured with the current patches, the two lines before it with the second published version and the others with the first. The sections below also use measurements of earlier builds.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/steps-dark.png">
-  <img src="figures/steps-light.png" width="800" alt="Generation and prompt speed of the 95B model with upstream and after nine steps">
+  <img src="figures/steps-light.png" width="800" alt="Generation and prompt speed of the 95B model with upstream and after ten steps">
 </picture>
 
 | Step | Generation, t/s | Prompt, t/s | VRAM per GPU | Section |
@@ -142,6 +144,7 @@ The table shows one conversation about C++ code with 10 turns and 31000 tokens. 
 | smaller buffers, 4864 experts | 18.3 | 134 | 7.5 GiB | [8](#8-smaller-buffers) |
 | less work between the kernels, aligned reads | 20.7 | 134 | 7.5 GiB | [9](#9-work-between-the-kernels), [3](#3-multiplications-and-loads) |
 | BF16 routers, 128 experts of the MTP block | 20.9 | 134 | 7.5 GiB | [9](#9-work-between-the-kernels) |
+| zero inputs skipped, longer queue | 25.5 | 146 | 7.5 GiB | [9](#9-work-between-the-kernels) |
 
 ### 1. Starting point
 
@@ -186,6 +189,16 @@ The weights are read through the texture cache. One of the five SMs of a GPU tak
 | Read rate from memory, GB/s | 52 | 70 | 75 | 76 | 76 |
 
 A block of MXFP4 has 17 bytes, and the kernel read it byte by byte. Five aligned words per block, as in llama.cpp [pull request 36172](https://github.com/ggml-org/llama.cpp/pull/36172), shorten an expert call by 16 to 26%. The routers of the expert layers are F32 matrices. One warp for 4 rows and 16 bytes per load read them in 90 µs, before 101 µs.
+
+Arithmetic instructions differ in speed as well. Results per clock of one SM, measured with one instruction at a time:
+
+| Instruction | Results per clock |
+|---|---:|
+| `FFMA`, `FADD`, `IADD`, `XMAD`, `VMAD` on halves of a word | 119 to 125 |
+| shifts, `BFE`, `PRMT`, `VMAD` on bytes | 63 |
+| conversions between integer and float, `FLO`, `POPC` | 32 |
+
+The compiler shifts the upper half of a word down before it multiplies. `VMAD` reads that half directly. Conversions can be replaced by an addition, if the integer is kept in the mantissa of a float. The expert kernel of 0015 uses both.
 
 For prompt batches upstream does not use its batched kernels (MMQ) on Maxwell. The fallback converts the whole matrix to F32 for every call. The MMQ kernels also run on Maxwell. With 0002 and micro-batches of 512 tokens the prompt speed on four GPUs went from 84 to 203 t/s for Qwen3-Coder-30B and from 109 to 210 t/s for gpt-oss-20b.
 
@@ -284,11 +297,11 @@ The hot set grew from 3840 to 4864 experts.
 
 ### 9. Work between the kernels
 
-A step of the 95B model computes one draft token and verifies it. It took 79 ms, and the GPUs ran kernels for 59 ms of it. Profiles of the server thread showed what they waited for.
+A step of the 95B model computes one draft token and verifies it. It took 79 ms, and the GPUs ran kernels for 59 ms of it. Profiles of the server thread and of the GPUs showed what they waited for.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="figures/step-time-dark.png">
-  <img src="figures/step-time-light.png" width="800" alt="Time of one generation step after each of six changes, for two tasks">
+  <img src="figures/step-time-light.png" width="800" alt="Time of one generation step after each of eight changes, for two tasks">
 </picture>
 
 - **Subgraphs (0007).** The tensor split builds a subgraph per GPU and keeps it for the next step. A counter of allocations tells when it is out of date. The draft model allocates twice per step. With one counter for all buffers this discarded the subgraphs of the main model every time. Now each buffer has its own counter.
@@ -296,8 +309,11 @@ A step of the 95B model computes one draft token and verifies it. It took 79 ms,
 - **Sampling (0012).** The sampler made a list of all 262144 tokens three times per step, and top-k kept 40 of them. The list now holds only the tokens that top-k can keep, an idea from miminashi.
 - **Routers (0001, 0011).** The file stores the routers as F32, and every value is a BF16 number. `LLAMA_ROUTER_BF16=1` sends them to the GPUs as BF16. A router then takes 49 µs, and each GPU has 87 MiB more free memory.
 - **Aligned reads (0001).** See [section 3](#3-multiplications-and-loads).
+- **Zero inputs (0015, 0016).** The activation of the experts is a squared ReLU, and 83% of its results are zero. The next product multiplied them all the same. Its matrices are now stored by columns, and the columns of zero inputs are not read. Rewriting them in place after loading takes 5 s. For two tokens the product takes 44 µs on a GPU, before 163 µs. Ten calls on the CPU take 87 µs, before 622 µs.
+- **Queue (0003, 0014).** The GPUs were idle for 19% of a step. The host can queue work ahead of them, but the reduction had two slots, and the host waited for a free one. The scheduler also let the GPUs finish everything before it queued the work that follows a CPU part. There are eight slots now, and this work is queued first.
+- **Shared expert (0011).** It does not depend on the experts of the CPU. The GPUs now compute it before they wait for them. Without the longer queue this did not help. Laguna S went from 11.1 to 12.1 t/s with both.
 
-The first three changes leave the output identical. The kernels of the last three add in another order, and the output differs by rounding.
+The kernels for the routers, the aligned reads and the columns add in another order, and the output differs by rounding. The other changes leave it identical.
 
 ### 10. Drafts
 
@@ -337,11 +353,10 @@ NemoChonk with 3840 hot experts:
 |---|---|
 | `VMAD.S8.S8` byte products in the MXFP4 kernel | same time |
 | Q4_K: two whole sub-blocks per call | 42% fewer instructions, 2.3 times slower |
-| aligned reads for Q8_0 | up to 26% faster in a test of the kernel alone, same speed in the model |
-| shared expert computed while the CPU computes its experts | step 3% longer, the CPU starts later |
+| aligned reads for Q8_0 | up to 26% faster in a loop of its own, same speed in the model, where other kernels run in between and its longer code is fetched again |
+| matrices with the same input in one launch, as upstream does from Volta on | 31% fewer launches, step 4 to 5 ms longer |
 | one launch thread per GPU | 49.7 to 49.8 ms per token, 49.8 without |
 | expert cache of llama.cpp (`--moe-cache-mib`) | works with the layer split only. On a patched build without drafts NemoChonk reaches 8.9 t/s with it and 13.5 t/s with whole expert layers in the tensor split |
-| zero-skipping column layout for the expert `down` product | kernel 2.7 times faster, building the copies takes longer than they save |
 | draft probability threshold 0.5 to 0.9 | 12 to 22% slower |
 | separate CUDA graphs per batch shape | same speed, 85 to 112 MiB more memory |
 
@@ -370,7 +385,7 @@ The M10 next to a newer GPU:
 
 For cooling there is also a [shroud with two fans](https://github.com/cronos3k/NVIDIA-Tesla-M10-dual-fan-shroud) that blow directly onto the heatsink.
 
-Papers on experts split between CPU and GPU: [Fiddler](https://arxiv.org/abs/2402.07033), [Huang et al.](https://arxiv.org/abs/2512.16473), [Ostinato](https://arxiv.org/abs/2611.11533), [Apto](https://arxiv.org/abs/2611.01859). On drafts from repeated text: [SuffixDecoding](https://arxiv.org/abs/2411.04975).
+Papers on experts split between CPU and GPU: [Fiddler](https://arxiv.org/abs/2402.07033), [Huang et al.](https://arxiv.org/abs/2512.16473), [Ostinato](https://arxiv.org/abs/2611.11533), [Apto](https://arxiv.org/abs/2611.01859). On skipping the zeros of a ReLU: [ReLU Strikes Back](https://arxiv.org/abs/2310.04564), [PowerInfer](https://arxiv.org/abs/2312.12456). On drafts from repeated text: [SuffixDecoding](https://arxiv.org/abs/2411.04975).
 
 ## Files
 
