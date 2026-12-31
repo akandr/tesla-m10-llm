@@ -8,3 +8,5 @@ short candidate list,69.1,71.5
 router kernel with 4 rows per warp,68.5,70.6
 routers as BF16,67.4,69.4
 aligned reads of MXFP4 experts,65.4,68.6
+columns of zero inputs skipped,60.9,62.0
+"longer queue, shared expert first",58.3,58.4

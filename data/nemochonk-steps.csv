@@ -99,3 +99,13 @@ name,step,prompt_tokens,cached_tokens,prompt_tps,gen_tokens,gen_tps,drafted,acce
 "10 routers as BF16, experts of the draft",turn8,3139,22119,132.75,128,20.45,76,51,7701,50.8,68
 "10 routers as BF16, experts of the draft",turn9,3074,25254,131.93,128,19.27,80,46,7707,50.8,69
 "10 routers as BF16, experts of the draft",turn10,2949,28324,128.12,128,21.3,72,54,7713,50.8,69
+"11 zeros skipped, longer queue",turn1,3257,0,148.75,128,24.91,71,55,7677,50.5,57
+"11 zeros skipped, longer queue",turn2,3367,3253,149.99,128,25.31,73,53,7677,50.7,59
+"11 zeros skipped, longer queue",turn3,2829,6616,144.71,128,27.03,71,56,7691,50.8,61
+"11 zeros skipped, longer queue",turn4,3090,9441,148.11,128,27.42,71,56,7691,50.9,63
+"11 zeros skipped, longer queue",turn5,3090,12527,146.46,128,25.79,76,51,7691,50.9,64
+"11 zeros skipped, longer queue",turn6,3176,15613,147.66,128,25.39,76,50,7691,50.9,66
+"11 zeros skipped, longer queue",turn7,3338,18785,147.52,128,25.27,78,49,7691,50.9,66
+"11 zeros skipped, longer queue",turn8,3139,22119,144.32,128,24.61,76,50,7693,50.9,68
+"11 zeros skipped, longer queue",turn9,3074,25254,142.82,128,24.48,77,49,7699,50.9,68
+"11 zeros skipped, longer queue",turn10,2949,28324,139.36,128,25.09,78,49,7705,50.9,69
