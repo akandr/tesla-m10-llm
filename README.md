@@ -315,6 +315,8 @@ During generation the indexer scores every position of the context for one or tw
 
 The scores are bit-identical. Generation went from 15.3 to 17.5 t/s at 55000 tokens of context and from 8.9 to 13.5 t/s at 242000.
 
+Qwen4 also selects its context positions, 2051 per token. The sparse attention kernel of [section 6](#6-reading-prompts) works for it with `GGML_CUDA_FATTN_TILE_SPARSE_RATIO=4`. At 46000 tokens of context prompts run at 106 t/s, before 55, and generation at 24.3 t/s, before 19.1.
+
 ### 8. Smaller buffers
 
 100 MiB per GPU hold 125 experts. Two buffers were larger than needed:
@@ -410,9 +412,17 @@ NemoChonk with 3840 hot experts:
 
 **Memory compaction.** With 50 GiB of pinned weights the kernel thread `kcompactd0` ran for whole requests and interrupted the compute threads. Generation fell from 20.6 t/s to between 14 and 17. `vm.compaction_proactiveness=0` stops it.
 
-**Bit errors.** Repeated runs of the same prompt sometimes gave slightly different logits. The cause is GPU 0 of this card: at full clock it reads a single bit wrong in about 1 of 900 large SGEMM calls. GPU 2 showed one error in 15000 calls, GPU 1 and GPU 3 none. With a lower power limit the errors stop. NemoChonk answered a fixed prompt and seed with the same text in 11 of 11 server runs with GPU 0 at 40 W or less. At 53 W 5 of 20 runs gave another text. The perplexity test of NemoChonk repeated exactly in 2 of 2 runs with all four GPUs at 26.5 W. With GPU 0 alone at 26.5 W a repeated run differed by a KL divergence of 0.0004.
+**Bit errors.** Repeated runs of the same prompt sometimes gave slightly different logits. The cause is GPU 0 of this card. In large matrix products of cuBLAS it reads single bits wrong when its clock is close to the maximum:
 
-**Repeated runs of Qwen4.** In the tensor split two runs of the perplexity test with the same command often give different logits, with a KL divergence of up to 0.009. With GPU 0 alone at 26.5 W 10 of 17 repeated runs differed from the first, and 1 of 7 with all four GPUs at 26.5 W. Upstream in the tensor split differed in 3 of 3 runs with all four GPUs at 26.5 W. With a micro-batch of 64 tokens 5 of 5 runs repeated. The number of CPU threads and the order of the top-k indices have no effect. The cause is not known.
+| Clock of GPU 0, MHz | 980 | 1040 | 1090 | 1137 | 1150 |
+|---|---:|---:|---:|---:|---:|
+| Wrong products of 12000 | 0 | 0 | 2 | 16 | 13 |
+
+The temperature has little effect. The same load gave 20 wrong products of 12000 at 52 to 60 °C and 16 at 40 °C. GPU 2 had one wrong product in 31000, GPU 1 and GPU 3 had none.
+
+A lower power limit makes the errors rare. NemoChonk answered a fixed prompt and seed with the same text in 11 of 11 server runs with GPU 0 at 40 W or less, and in 15 of 20 at 53 W. The limit does not exclude errors, because the clock rises for a moment after every pause. In a test with pauses 4 of 5000 products were wrong at 26.5 W.
+
+`GGML_CUDA_MMQ_NODP4A_DENSE_MAX=1000000` and `GGML_CUDA_INDEXER_GEMM=0` keep the quantized matrices and the indexer away from cuBLAS. With them Qwen4 repeated its logits in 13 of 13 runs at 53 W, and with cuBLAS in 6 of 11. The perplexity test takes 10% longer. Generation does not use cuBLAS.
 
 ## Related work
 

@@ -83,7 +83,9 @@
  },
  "qwen4/m10": {
   "base": "m10",
-  "env": {},
+  "env": {
+   "GGML_CUDA_FATTN_TILE_SPARSE_RATIO": 4
+  },
   "args": "-lm none -m {models}/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf -ot per_layer_token_embd=CPU -md {models}/mtp-Qwen4-35B-A3B-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 1 -c 65536 -b 512 -ub 512"
  },
  "bonsai/m10": {

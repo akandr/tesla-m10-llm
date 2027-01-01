@@ -8,6 +8,7 @@ The power limit is 53 W per GPU unless a file says 45 W. Speeds are tokens per s
 | `nemochonk-steps.csv` | `bench/bench.py --conversation 10 --corpus llama.cpp/src/llama-context.cpp bench/nemochonk-steps.json`. Steps 2 to 8 ran on the patches of commit `66505c5`, steps 9 and 10 on those of `639ce56`, step 11 on those of `49eab94`, steps 12 and 13 on the current ones |
 | `nemochonk-depth.csv` | the same conversation with 17 turns, upstream and patched build |
 | `nemochonk-long.csv` | 28000 characters per turn, contexts of 128k and 256k tokens, patched build |
+| `qwen4-depth.csv` | the conversation with 15 turns for Qwen4, with and without `GGML_CUDA_FATTN_TILE_SPARSE_RATIO=4` |
 | `mmvq-shape.csv`, `quant-types.csv` | launch shape of the matrix-vector kernel, one GPU, 45 W |
 | `allreduce.csv` | time of one reduction over four GPUs |
 | `hot-set.csv`, `hot-policies.csv` | expert placement and replacement policies |
