@@ -293,9 +293,9 @@ def conversation(file, name):
 
 def depth():
     # file, run, label, colour, label position in the two panels
-    lines = (("nemochonk-depth.csv", "nemochonk/m10", "64k context", T["c"][0], (60, 26.8), (60, 137)),
-             ("nemochonk-long.csv", "nemochonk/m10-128k", "128k", T["c"][2], (128, 24.2), (98, 105)),
-             ("nemochonk-long.csv", "nemochonk/m10-256k", "256k", T["c"][6], (186, 22.3), (185, 87)),
+    lines = (("nemochonk-depth.csv", "nemochonk/m10", "64k context", T["c"][0], (60, 32.0), (60, 142)),
+             ("nemochonk-long.csv", "nemochonk/m10-128k", "128k", T["c"][2], (128, 26.6), (128, 98)),
+             ("nemochonk-long.csv", "nemochonk/m10-256k", "256k", T["c"][6], (186, 23.8), (185, 87)),
              ("nemochonk-depth.csv", "nemochonk/stock-layer", "upstream, 64k", T["c"][1], (60, 5.9), (60, 22)))
     fig, axs = axes(9.6, 3.9, 1, 2)
     for i, (a, key, tok, head) in enumerate(zip(axs, ("gen_tps", "prompt_tps"), ("gen_tokens", "prompt_tokens"),
@@ -309,7 +309,7 @@ def depth():
             a.annotate(f"{label}, mean {mean:.{1 if i == 0 else 0}f}", at[i], (9, 0), textcoords="offset points", va="center", color=T["text"],
                        fontsize=9, bbox=dict(facecolor=T["bg"], edgecolor="none", pad=1.5))
             a.plot(*at[i], marker="s", markersize=7, color=col, markeredgecolor=T["bg"], markeredgewidth=1)
-        a.set_ylim(0, (30, 160)[i])
+        a.set_ylim(0, (35, 170)[i])
         a.set_xlim(0, 258)
         a.grid(axis="y", color=T["grid"], linewidth=0.8)
         names(a, "thousand tokens in the conversation", "tokens per second")
@@ -320,13 +320,13 @@ def depth():
 
 STEPS = ("upstream, layer split", "+ kernels for Maxwell", "+ tensor split", "+ prompt experts on the GPUs", "+ adaptive hot set",
          "+ faster prompt path", "+ indexer kernel", "+ smaller buffers, more experts", "+ less work between kernels",
-         "+ BF16 routers, draft experts", "+ zeros skipped, longer queue")
+         "+ BF16 routers, draft experts", "+ zeros skipped, longer queue", "+ fewer launches, cheap drafts", "+ drafts of 1 to 3 tokens")
 
 
 def steps():
     data = rows("nemochonk-steps.csv")
     order = list(dict.fromkeys(r["name"] for r in data))
-    fig, axs = axes(9.6, 5.9, 1, 2, sharey=True)
+    fig, axs = axes(9.6, 6.8, 1, 2, sharey=True)
     cols = [ramp()(i / max(1, len(order) - 1)) for i in range(len(order))]
     y = np.arange(len(order))[::-1]
     for a, tok, key, head in ((axs[0], "gen_tokens", "gen_tps", "Generation of NemoChonk 95B"), (axs[1], "prompt_tokens", "prompt_tps", "Prompt speed of NemoChonk 95B")):
@@ -339,13 +339,13 @@ def steps():
         a.xaxis.set_major_locator(plt.MaxNLocator(5, integer=True))
         a.grid(axis="x", color=T["grid"], linewidth=0.8)
         title(a, head)
-    fig.subplots_adjust(left=0.215, right=0.985, top=0.93, bottom=0.105, wspace=0.07)
+    fig.subplots_adjust(left=0.215, right=0.985, top=0.94, bottom=0.091, wspace=0.07)
     return fig
 
 
 def step_time():
     data = rows("step-time.csv")
-    fig, axs = axes(9.6, 4.6, 1, 2, sharey=True)
+    fig, axs = axes(9.6, 6.9, 1, 2, sharey=True)
     cols = [ramp()(i / (len(data) - 1)) for i in range(len(data))]
     y = np.arange(len(data))[::-1]
     for a, key, head in ((axs[0], "rewrite", "Rewriting a file"), (axs[1], "explain", "Explaining code")):
@@ -358,7 +358,7 @@ def step_time():
         a.xaxis.set_major_locator(plt.MaxNLocator(5, integer=True))
         a.grid(axis="x", color=T["grid"], linewidth=0.8)
         title(a, head)
-    fig.subplots_adjust(left=0.29, right=0.985, top=0.895, bottom=0.145, wspace=0.07)
+    fig.subplots_adjust(left=0.325, right=0.985, top=0.93, bottom=0.097, wspace=0.07)
     return fig
 
 

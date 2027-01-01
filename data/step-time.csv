@@ -1,5 +1,6 @@
 # NemoChonk 95B, context 65536, 53 W, 1.6k prompt tokens. Milliseconds per step (one draft token and its verification):
 # generation time divided by the number of drafts. rewrite: a file of 5.5 KB, explain: 600 tokens. Changes add up from top to bottom.
+# The row of the partial sums was measured with an earlier 16-bit format, a scaled F16.
 change,rewrite,explain
 before,78.8,81.4
 subgraphs kept between steps,71.7,73.8
@@ -10,3 +11,9 @@ routers as BF16,67.4,69.4
 aligned reads of MXFP4 experts,65.4,68.6
 columns of zero inputs skipped,60.9,62.0
 "longer queue, shared expert first",58.3,58.4
+"one launch per input, expert kernels, uploads",54.2,54.8
+MTP block once per step,53.0,53.7
+partial sums in 16 bits,51.9,52.4
+fused stream update,50.6,51.4
+draft head with 32768 tokens,47.9,48.6
+prefetch on the CPU,47.7,48.2

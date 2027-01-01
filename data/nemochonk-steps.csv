@@ -109,3 +109,23 @@ name,step,prompt_tokens,cached_tokens,prompt_tps,gen_tokens,gen_tps,drafted,acce
 "11 zeros skipped, longer queue",turn8,3139,22119,144.32,128,24.61,76,50,7693,50.9,68
 "11 zeros skipped, longer queue",turn9,3074,25254,142.82,128,24.48,77,49,7699,50.9,68
 "11 zeros skipped, longer queue",turn10,2949,28324,139.36,128,25.09,78,49,7705,50.9,69
+"12 one launch per input, cheaper drafts",turn1,3257,0,156.79,128,29.29,74,53,7551,50.5,58
+"12 one launch per input, cheaper drafts",turn2,3367,3253,157.96,128,30.66,69,57,7551,50.6,60
+"12 one launch per input, cheaper drafts",turn3,2829,6616,151.78,128,30.63,73,54,7566,50.7,61
+"12 one launch per input, cheaper drafts",turn4,3090,9441,156.15,128,31.38,71,56,7566,50.8,63
+"12 one launch per input, cheaper drafts",turn5,3090,12527,153.97,128,31.08,72,55,7566,50.8,64
+"12 one launch per input, cheaper drafts",turn6,3176,15613,155.42,128,30.49,75,52,7566,50.8,65
+"12 one launch per input, cheaper drafts",turn7,3338,18785,155.32,128,27.93,78,48,7566,50.8,67
+"12 one launch per input, cheaper drafts",turn8,3139,22119,151.9,128,28.29,75,51,7568,50.8,68
+"12 one launch per input, cheaper drafts",turn9,3074,25254,150.51,128,27.81,79,48,7574,50.8,68
+"12 one launch per input, cheaper drafts",turn10,2949,28324,146.3,128,29.89,73,53,7580,50.8,69
+13 drafts of 1 to 3 tokens,turn1,3257,0,156.87,128,26.9,97,67,7602,50.8,58
+13 drafts of 1 to 3 tokens,turn2,3367,3253,158.04,128,28.53,99,68,7656,51.2,60
+13 drafts of 1 to 3 tokens,turn3,2829,6616,151.67,128,29.91,97,72,7697,51.4,61
+13 drafts of 1 to 3 tokens,turn4,3090,9441,155.7,128,29.96,103,72,7697,51.5,63
+13 drafts of 1 to 3 tokens,turn5,3090,12527,153.85,128,29.88,93,63,7697,51.5,64
+13 drafts of 1 to 3 tokens,turn6,3176,15613,155.45,128,30.96,96,67,7697,51.5,65
+13 drafts of 1 to 3 tokens,turn7,3338,18785,155.05,128,29.55,95,62,7698,51.5,66
+13 drafts of 1 to 3 tokens,turn8,3139,22119,151.73,128,28.38,96,66,7700,51.5,67
+13 drafts of 1 to 3 tokens,turn9,3074,25254,150.25,128,26.55,98,59,7707,51.5,68
+13 drafts of 1 to 3 tokens,turn10,2949,28324,145.79,128,29.9,96,64,7713,51.5,68
