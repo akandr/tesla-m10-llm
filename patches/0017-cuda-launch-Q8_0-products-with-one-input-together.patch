@@ -1,0 +1,499 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:54 +0100
+Subject: [PATCH] cuda: launch Q8_0 products with one input together
+
+A recurrent mixer multiplies six matrices with the same vector, and
+every launch costs 10 us on a GM107. A thread now reads a whole block of
+32 weights with aligned loads.
+
+Assisted-by: Claude:claude-opus-5-6
+Assisted-by: Claude:claude-fable-5-2
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/src/ggml-cuda/fusion.cu      |  75 ++++++++++--
+ ggml/src/ggml-cuda/mmvq.cu        | 183 +++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/mmvq.cuh       |   6 +-
+ src/models/nemochonk.cpp          |  17 ++-
+ tests/test-backend-ops/fusion.cpp |  15 ++-
+ 5 files changed, 271 insertions(+), 25 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index b9502f3..d5e4fcb 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2061,14 +2061,15 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
+     return idxs[3] - i;
+ }
+ 
+-// NVIDIA Volta+ only and not cc 12.1, as device or device code (no decode gain there); the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
++// NVIDIA Volta+ and not cc 12.1, as device or device code (no decode gain there), and Maxwell for Q8_0 weights; the group kernel is a stub for the excluded device code and HIP/MUSA don't build it
+ static bool ggml_cuda_mul_mat_vec_q_group_supported(const int cc) {
+-    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10 &&
+-        ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA;
++    const int arch = ggml_cuda_highest_compiled_arch(cc);
++    return GGML_CUDA_CC_IS_NVIDIA(cc) && cc != GGML_CUDA_CC_GB10 && arch != GGML_CUDA_CC_GB10 &&
++        (arch < GGML_CUDA_CC_PASCAL || arch >= GGML_CUDA_CC_VOLTA);
+ }
+ 
+ // a MUL_MAT that an MMVQ group may take, by checks that do not depend on the batch size or GGML_TENSOR_FLAG_COMPUTE
+-static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node) {
++static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node, const int cc) {
+     if (node->op != GGML_OP_MUL_MAT || node->type != GGML_TYPE_F32 || node->src[1]->type != GGML_TYPE_F32) {
+         return false;
+     }
+@@ -2080,7 +2081,7 @@ static bool ggml_cuda_mul_mat_vec_q_group_candidate(const ggml_tensor * node) {
+     const ggml_tensor * src0 = node->src[0];
+     // a view gets its buffer at allocation, so take the buffer of the tensor it views
+     const ggml_backend_buffer_t buf = (src0->view_src ? src0->view_src : src0)->buffer;
+-    return ggml_cuda_mul_mat_vec_q_group_supports_type(src0->type) && ggml_is_matrix(src0) && buf &&
++    return ggml_cuda_mul_mat_vec_q_group_supports_type(src0->type, cc) && ggml_is_matrix(src0) && buf &&
+         ggml_backend_buffer_get_usage(buf) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+ }
+ 
+@@ -2122,7 +2123,7 @@ static bool ggml_cuda_can_move_before(const ggml_cgraph * cgraph, int first, int
+ // whether node is a MUL_MAT on src1 that ggml_cuda_mul_mat runs with MMVQ, in the form the group takes (the caller checks that src1 is contiguous and 2D)
+ static bool ggml_cuda_mul_mat_vec_q_groupable(const ggml_tensor * node, const ggml_tensor * src1, const int cc) {
+     if (node->src[1] != src1 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_is_empty(node) ||
+-            !ggml_cuda_mul_mat_vec_q_group_candidate(node)) {
++            !ggml_cuda_mul_mat_vec_q_group_candidate(node, cc)) {
+         return false;
+     }
+     const ggml_tensor * src0 = node->src[0];
+@@ -2168,8 +2169,59 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
+         return 0;
+     }
+ 
+-    ggml_cuda_mul_mat_vec_q_group(*cuda_ctx, nodes, n);
+-    return n - 1;
++    // On Maxwell the group can write into a CONCAT of its results that follows it: CONCAT(CONCAT(a, b), c) or CONCAT(a, b)
++    ggml_tensor * outs[MMVQ_MAX_GROUP_SIZE] = {};
++    int64_t       out_rows[MMVQ_MAX_GROUP_SIZE] = {};
++    int           n_concat = 0;
++    ggml_tensor * concat   = nullptr;
++    if (ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_PASCAL) {
++        const auto member = [&](const ggml_tensor * t) {
++            for (int k = 0; k < n; ++k) {
++                if (nodes[k] == t && ggml_node_has_n_uses(cgraph, i + k, 1)) {
++                    return k;
++                }
++            }
++            return -1;
++        };
++        for (int j = i + n; j < cgraph->n_nodes; ++j) {
++            ggml_tensor * node = cgraph->nodes[j];
++            if (node->op != GGML_OP_CONCAT || ggml_get_op_params_i32(node, 0) != 0 || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++                    !ggml_is_contiguous(node)) { // it can overlap src1, which is read as q8_1 rows only
++                break;
++            }
++            const int b = member(node->src[1]);
++            if (b < 0 || outs[b] != nullptr) {
++                break;
++            }
++            if (concat == nullptr) {
++                const int a = member(node->src[0]);
++                if (a < 0 || a == b) {
++                    break;
++                }
++                outs[a] = node;
++            } else if (node->src[0] != concat || !ggml_node_has_n_uses(cgraph, j - 1, 1)) {
++                break;
++            }
++            outs[b]     = node;
++            out_rows[b] = node->src[0]->ne[0];
++            for (auto & out : outs) {
++                out = out != nullptr ? node : nullptr; // the outer CONCAT starts with the rows of the inner one
++            }
++            concat = node;
++            ++n_concat;
++        }
++        for (int k = 0; k < n && concat != nullptr; ++k) {
++            if (outs[k] == nullptr && ggml_cuda_tensors_overlap(nodes[k], concat)) {
++                concat = nullptr;
++            }
++        }
++    }
++    if (concat == nullptr) {
++        ggml_cuda_mul_mat_vec_q_group(*cuda_ctx, nodes, n);
++        return n - 1;
++    }
++    ggml_cuda_mul_mat_vec_q_group(*cuda_ctx, nodes, n, outs, out_rows);
++    return n + n_concat - 1;
+ }
+ 
+ // try and fuse nodes and return the number of nodes to skip
+@@ -3020,14 +3072,15 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
+ static constexpr int MMVQ_GROUP_LOOKAHEAD = 80;
+ 
+ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
+-    if (!ggml_cuda_mul_mat_vec_q_group_supported(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
++    const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
++    if (!ggml_cuda_mul_mat_vec_q_group_supported(cc)) {
+         return false;
+     }
+ 
+     bool grouped = false;
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         const ggml_tensor * node = cgraph->nodes[i];
+-        if (!ggml_cuda_mul_mat_vec_q_group_candidate(node) || ggml_cuda_mul_mat_fused_with_next(cgraph, i)) {
++        if (!ggml_cuda_mul_mat_vec_q_group_candidate(node, cc) || ggml_cuda_mul_mat_fused_with_next(cgraph, i)) {
+             continue;
+         }
+         int n = 1;
+@@ -3037,7 +3090,7 @@ bool ggml_cuda_fusion_reorder_mul_mat_vec_q(ggml_backend_cuda_context * cuda_ctx
+             if (cand->op == GGML_OP_SOFT_MAX || cand->op == GGML_OP_MUL_MAT_ID) {
+                 break;
+             }
+-            if (cand->src[1] != node->src[1] || !ggml_cuda_mul_mat_vec_q_group_candidate(cand) ||
++            if (cand->src[1] != node->src[1] || !ggml_cuda_mul_mat_vec_q_group_candidate(cand, cc) ||
+                     ggml_cuda_mul_mat_fused_with_next(cgraph, j) || !ggml_cuda_can_move_before(cgraph, i + n, j)) {
+                 continue;
+             }
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index cd237fe..c71bf2c 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1441,6 +1441,19 @@ static __global__ void mul_mat_vec_q_moe(
+     }
+ }
+ 
++// VMAD on Maxwell multiplies either half of a word at the rate of an addition and needs no shift for the upper one. On
++// bytes it has half of that rate.
++static __device__ __forceinline__ uint32_t mmvq_unpack_bytes(const uint32_t v, const uint32_t sel) {
++    uint32_t r;
++    asm("prmt.b32 %0, %1, 0, %2;" : "=r"(r) : "r"(v), "r"(sel)); // __byte_perm drops the sign extension bit of sel
++    return r;
++}
++
++static __device__ __forceinline__ void mmvq_mad_halves(int & sum, const uint32_t a, const uint32_t b) {
++    asm("vmad.s32.s32.s32 %0, %1.h0, %2.h0, %0;" : "+r"(sum) : "r"(a), "r"(b));
++    asm("vmad.s32.s32.s32 %0, %1.h1, %2.h1, %0;" : "+r"(sum) : "r"(a), "r"(b));
++}
++
+ // Like mul_mat_vec_q_moe for MXFP4 without fusion, with one thread per block of 32 weights.
+ // The texture unit of a Maxwell SM takes about 14 loads per clock at any width up to 4 bytes. A block has 17 bytes, so
+ // vec_dot_mxfp4_q8_1 reads the weights byte by byte. Five aligned words per block (the load of llama.cpp pull request
+@@ -1658,6 +1671,149 @@ static std::pair<bool, bool> mmvq_flags_ncols_dst_1(const int cc, const mmvq_par
+     return {small_k, !small_k && should_halve_iters()};
+ }
+ 
++// Q8_0 matrices on one src1, for Maxwell. The texture unit of an SM takes about 14 loads per clock at any width up to
++// 4 bytes. vec_dot_q8_0_q8_1 has to read the weights with 16-bit loads, as a block has 34 bytes. Here a thread has a whole
++// block of each row and reads it with 9 aligned words.
++#define MMVQ_Q8_0_WIDE_ROWS_PER_BLOCK 4
++
++// The matrices have one pointer with offsets. Reads through a pointer out of an array are not known to be of constant data,
++// the compiler then bypasses the texture cache and the kernel takes 3 times as long.
++struct mmvq_q8_0_wide_args {
++    uint32_t offset   [MMVQ_MAX_GROUP_SIZE]; // of the first row, in units of 16 bits, which covers 8 GiB
++    uint32_t stride   [MMVQ_MAX_GROUP_SIZE]; // of the rows, in the same units
++    uint32_t nrows    [MMVQ_MAX_GROUP_SIZE];
++    uint32_t stride_dst[MMVQ_MAX_GROUP_SIZE]; // of the columns of dst
++    uint32_t block_end[MMVQ_MAX_GROUP_SIZE];
++    float  * dst      [MMVQ_MAX_GROUP_SIZE];
++    int      n;
++};
++
++template <int ncols_dst>
++static __global__ void mul_mat_vec_q8_0_wide(
++        const void * vx_ptr, const void * vy_ptr, const uint32_t ncols_x, const uint32_t stride_col_y, const mmvq_q8_0_wide_args args) {
++    const uint32_t * GGML_CUDA_RESTRICT vx = (const uint32_t *) vx_ptr;
++    const uint32_t * GGML_CUDA_RESTRICT vy = (const uint32_t *) vy_ptr;
++
++    constexpr int   nrows     = MMVQ_Q8_0_WIDE_ROWS_PER_BLOCK;
++    constexpr int   warp_size = 32;
++    constexpr int   nwords    = QK8_0/4;
++    constexpr int   int_zero  = 0x4B400000; // the sums are kept in the mantissa of a float, which needs no conversion
++    constexpr float flt_zero  = 12582912.0f;
++    static_assert(sizeof(block_q8_0) == 34 && sizeof(block_q8_1) == 4*(nwords + 1), "wrong block size");
++
++    int m = 0;
++    while (m < args.n - 1 && blockIdx.x >= args.block_end[m]) {
++        ++m;
++    }
++    const int lane      = threadIdx.x;
++    const int nblocks   = ncols_x/QK8_0;
++    const int nrows_dst = args.nrows[m];
++    const int row0      = nrows*(blockIdx.x - (m > 0 ? args.block_end[m - 1] : 0));
++
++    // rows past the end read the last row and are not written
++    uint32_t row_offset[nrows];
++#pragma unroll
++    for (int i = 0; i < nrows; ++i) {
++        row_offset[i] = args.offset[m] + (uint32_t) min(row0 + i, nrows_dst - 1)*args.stride[m];
++    }
++
++    float tmp[ncols_dst][nrows] = {{0.0f}};
++    for (int kb = lane; kb < nblocks; kb += warp_size) {
++        uint32_t qy[ncols_dst][nwords];
++        float    dy[ncols_dst];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const uint32_t * y  = vy + (nwords + 1)*(j*stride_col_y + kb);
++            const uint32_t   ds = y[0];
++            dy[j] = __low2float(*(const half2 *) &ds);
++#pragma unroll
++            for (int k = 0; k < nwords; ++k) {
++                qy[j][k] = y[1 + k];
++            }
++        }
++        const uint32_t block_offset = 17*kb;
++#pragma unroll
++        for (int i = 0; i < nrows; ++i) {
++            const uint32_t   offset = row_offset[i] + block_offset;
++            const uint32_t * x      = vx + (offset >> 1);
++            const uint32_t   shift  = offset & 1 ? 32 : 16;
++
++            uint32_t       word = x[0];
++            const uint32_t dw   = offset & 1 ? word >> 16 : word;
++            const float    dx   = __low2float(*(const half2 *) &dw);
++
++            int sumi[ncols_dst];
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                sumi[j] = int_zero;
++            }
++#pragma unroll
++            for (int k = 0; k < nwords; ++k) {
++                const uint32_t next = x[1 + k];
++                const uint32_t qx   = __funnelshift_rc(word, next, shift);
++                word = next;
++                const uint32_t x0 = mmvq_unpack_bytes(qx, 0x9180);
++                const uint32_t x1 = mmvq_unpack_bytes(qx, 0xb3a2);
++#pragma unroll
++                for (int j = 0; j < ncols_dst; ++j) {
++                    mmvq_mad_halves(sumi[j], x0, mmvq_unpack_bytes(qy[j][k], 0x9180));
++                    mmvq_mad_halves(sumi[j], x1, mmvq_unpack_bytes(qy[j][k], 0xb3a2));
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                tmp[j][i] += dx*dy[j]*(__int_as_float(sumi[j]) - flt_zero);
++            }
++        }
++    }
++
++    float * dst = args.dst[m];
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        float value = 0.0f;
++#pragma unroll
++        for (int i = 0; i < nrows; ++i) {
++            const float sum = warp_reduce_sum<warp_size>(tmp[j][i]);
++            if (lane == i) { // an index known at compile time keeps the sums in registers
++                value = sum;
++            }
++        }
++        if (lane < nrows && row0 + lane < nrows_dst) {
++            dst[j*args.stride_dst[m] + row0 + lane] = value;
++        }
++    }
++}
++
++static void mul_mat_vec_q8_0_wide_launch(const mmvq_group_args & group, const void * vy, const int ncols_x, const int ncols_dst, const int stride_col_y, cudaStream_t stream,
++        const uint32_t * strides_dst = nullptr) {
++    // the kernel loads words from an aligned base, a matrix can start at any even offset from it
++    const char * vx = (const char *) ((uintptr_t) *std::min_element(group.x, group.x + group.n) & ~(uintptr_t) 3);
++    mmvq_q8_0_wide_args args = {};
++    uint32_t nblocks = 0;
++    for (int m = 0; m < group.n; ++m) {
++        nblocks += (group.stride_col_dst[m] + MMVQ_Q8_0_WIDE_ROWS_PER_BLOCK - 1)/MMVQ_Q8_0_WIDE_ROWS_PER_BLOCK;
++        GGML_ASSERT(((uintptr_t) group.x[m] & 1) == 0);
++        args.offset[m]    = ((const char *) group.x[m] - vx)/2;
++        args.stride[m]    = group.stride_row_x[m]*sizeof(block_q8_0)/2;
++        args.nrows[m]     = group.stride_col_dst[m];
++        args.block_end[m] = nblocks;
++        args.dst[m]       = group.dst[m];
++        args.stride_dst[m] = strides_dst != nullptr ? strides_dst[m] : group.stride_col_dst[m];
++    }
++    args.n = group.n;
++    const ggml_cuda_kernel_launch_params launch_params(dim3(nblocks, 1, 1), dim3(32, 1, 1), 0, stream);
++    const auto launch = [&](auto * kernel) {
++        ggml_cuda_kernel_launch(kernel, launch_params, vx, vy, (uint32_t) ncols_x, (uint32_t) stride_col_y, args);
++    };
++    switch (ncols_dst) {
++        case 1: launch(mul_mat_vec_q8_0_wide<1>); break;
++        case 2: launch(mul_mat_vec_q8_0_wide<2>); break;
++        case 3: launch(mul_mat_vec_q8_0_wide<3>); break;
++        case 4: launch(mul_mat_vec_q8_0_wide<4>); break;
++        default: GGML_ABORT("fatal error");
++    }
++}
++
+ template <ggml_type type>
+ static void mul_mat_vec_q_switch_ncols_dst(
+         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
+@@ -2079,11 +2235,14 @@ static bool mul_mat_vec_q_group_switch_type(const ggml_type type, const F & f) {
+     }
+ }
+ 
+-bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
++bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type, const int cc) {
++    if (get_device_table_id(cc) == MMVQ_PARAMETERS_MAXWELL) {
++        return type == GGML_TYPE_Q8_0; // mul_mat_vec_q8_0_wide
++    }
+     return mul_mat_vec_q_group_switch_type(type, [](auto) {});
+ }
+ 
+-void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
++void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n, ggml_tensor * const * outs, const int64_t * out_rows) {
+     GGML_ASSERT(n >= 1 && n <= MMVQ_MAX_GROUP_SIZE);
+ 
+     const ggml_tensor * src1 = dsts[0]->src[1];
+@@ -2115,6 +2274,7 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor
+         const ggml_type type = dsts[i]->src[0]->type;
+ 
+         mmvq_group_args args = {};
++        uint32_t strides_dst[MMVQ_MAX_GROUP_SIZE];
+         for (int j = i; j < n; ++j) {
+             const ggml_tensor * src0 = dsts[j]->src[0];
+             if (done[j] || src0->type != type) {
+@@ -2124,10 +2284,21 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor
+             args.dst[args.n]            = (float *) dsts[j]->data;
+             args.stride_row_x[args.n]   = src0->nb[1] / ggml_type_size(type);
+             args.stride_col_dst[args.n] = dsts[j]->ne[0];
++            strides_dst[args.n]         = dsts[j]->ne[0];
++            if (outs != nullptr && outs[j] != nullptr) {
++                args.dst[args.n]    = (float *) outs[j]->data + out_rows[j];
++                strides_dst[args.n] = outs[j]->nb[1] / sizeof(float);
++            }
+             args.n++;
+             done[j] = true;
+         }
+ 
++        if (type == GGML_TYPE_Q8_0 && get_device_table_id(ggml_cuda_info().devices[ctx.device].cc) == MMVQ_PARAMETERS_MAXWELL) {
++            mul_mat_vec_q8_0_wide_launch(args, src1_q8_1_d, ne10, ne11, ne10_padded/QK8_1, stream, strides_dst);
++            continue;
++        }
++        GGML_ASSERT(outs == nullptr);
++
+         const bool supported = mul_mat_vec_q_group_switch_type(type, [&](auto type_tag) {
+             mul_mat_vec_q_group_switch_ncols_dst<decltype(type_tag)::value>(args, src1_q8_1_d, ne10, ne11, ne10_padded/QK8_1, stream);
+         });
+@@ -2137,13 +2308,13 @@ void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor
+ 
+ #else // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ 
+-void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+-    GGML_UNUSED_VARS(ctx, dsts, n);
++void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n, ggml_tensor * const * outs, const int64_t * out_rows) {
++    GGML_UNUSED_VARS(ctx, dsts, n, outs, out_rows);
+     GGML_ABORT("MMVQ groups are not supported on HIP and MUSA");
+ }
+ 
+-bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type) {
+-    GGML_UNUSED(type);
++bool ggml_cuda_mul_mat_vec_q_group_supports_type(const ggml_type type, const int cc) {
++    GGML_UNUSED_VARS(type, cc);
+     return false;
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 2b83dbb..3ccf51f 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -15,10 +15,12 @@ void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
+     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+ 
+ // n MUL_MATs on the same 2D F32 src1, each in the MMVQ path: src1 is quantized at most once and the MUL_MATs of each weight type run in one launch.
+-void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n);
++// outs: a tensor that has the rows of dsts[i] from row out_rows[i] on and is written in place of dsts[i], or null. The array
++// itself can be null, and it is for Q8_0 on Maxwell only.
++void ggml_cuda_mul_mat_vec_q_group(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, int n, ggml_tensor * const * outs = nullptr, const int64_t * out_rows = nullptr);
+ 
+ // whether ggml_cuda_mul_mat_vec_q_group has a kernel for this weight type
+-bool ggml_cuda_mul_mat_vec_q_group_supports_type(ggml_type type);
++bool ggml_cuda_mul_mat_vec_q_group_supports_type(ggml_type type, int cc);
+ 
+ void ggml_cuda_op_mul_mat_vec_q(
+     ggml_backend_cuda_context & ctx,
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 8c9086c..7af6636 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -428,8 +428,15 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     const int64_t channels = h*(d + r*(d + v));
+     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
+ 
+-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
+-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
++    // consecutive nodes, because the CUDA backend can compute the products with one src1 in one launch
++    ggml_tensor * xs[] = { l.wq, l.wk, l.wv, l.ssm_beta, l.ssm_alpha, l.wg };
++    for (auto *& cur : xs) {
++        cur = build_lora_mm(cur, x);
++        ggml_build_forward_expand(gf, cur);
++    }
++    auto * qkv = ggml_concat(ctx0, xs[0], xs[1], 0);
++    qkv = ggml_concat(ctx0, qkv, xs[2], 0);
++    ggml_build_forward_expand(gf, qkv);
+     qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+     auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
+     auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+@@ -449,9 +456,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+     auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
+     auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
+     auto * value = part(h*d*(1 + r), v, r);
+-    auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
++    auto * beta = ggml_sigmoid(ctx0, xs[3]);
+     beta = ggml_reshape_3d(ctx0, beta, h, r, n_tokens);
+-    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
++    auto * g = ggml_softplus(ctx0, ggml_add(ctx0, xs[4], l.ssm_dt_b));
+     g = ggml_mul(ctx0, g, l.ssm_a);
+     if (hparams.ssm_decay_min < 0.0f) {
+         g = ggml_clamp(ctx0, g, hparams.ssm_decay_min, 0.0f);
+@@ -478,7 +485,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp,
+         out = ggml_view_3d(ctx0, out, v, h, n_tokens, out->nb[1], r*out->nb[2], (r - 1)*out->nb[2]);
+     }
+     out = ggml_cont_2d(ctx0, out, v*h, n_tokens);
+-    out = ggml_mul(ctx0, out, ggml_silu(ctx0, build_lora_mm(l.wg, x)));
++    out = ggml_mul(ctx0, out, ggml_silu(ctx0, xs[5]));
+     out = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, out, v, h, n_tokens), hparams.f_norm_rms_eps);
+     out = ggml_mul(ctx0, ggml_reshape_2d(ctx0, out, v*h, n_tokens), l.ssm_norm);
+     return build_lora_mm(l.wo, out);
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 85c3e0a..8d46c38 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -2616,6 +2616,7 @@ struct test_mul_mat_group : public test_case {
+     const bool        other_src1; // the last MUL_MAT reads another src1
+     const bool        view_mid;   // the middle MUL_MAT reads a view of a wider weight, so its row stride differs from the others
+     const std::string tail;       // "swiglu": the last two feed a SWIGLU (gate/up fusion), "bias": the last one feeds a bias ADD (bias fusion)
++                                  // "concat": the first three are joined by two CONCATs
+     std::vector<ggml_tensor *> outs;
+ 
+     test_mul_mat_group(std::vector<ggml_type> types, int64_t k, int64_t n, bool other_src1 = false, bool view_mid = false, std::string tail = "none")
+@@ -2645,7 +2646,8 @@ struct test_mul_mat_group : public test_case {
+         ggml_tensor * w_view = nullptr;
+         if (view_mid) {
+             ggml_tensor * wide = ggml_new_tensor_2d(ctx, types[nm/2], k + ggml_blck_size(types[nm/2]), rows[nm/2]);
+-            w_view = ggml_view_2d(ctx, wide, k, rows[nm/2], wide->nb[1], 0);
++            // one block in, so that the view does not start at a multiple of 4 bytes for every type
++            w_view = ggml_view_2d(ctx, wide, k, rows[nm/2], wide->nb[1], ggml_type_size(types[nm/2]));
+             // the VIEW node goes first so that the MUL_MATs stay consecutive nodes
+             if (mode == MODE_TEST) {
+                 ggml_build_forward_expand(gf, w_view);
+@@ -2668,6 +2670,14 @@ struct test_mul_mat_group : public test_case {
+             outs.push_back(out);
+         } else if (tail == "bias") {
+             outs.back() = ggml_add(ctx, outs.back(), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rows[nm - 1], n));
++        } else if (tail == "concat") {
++            GGML_ASSERT(nm > 3);
++            ggml_tensor * out = ggml_concat(ctx, ggml_concat(ctx, outs[0], outs[1], 0), outs[2], 0);
++            if (mode == MODE_TEST) {
++                ggml_build_forward_expand(gf, out);
++            }
++            outs.erase(outs.begin(), outs.begin() + 3);
++            outs.insert(outs.begin(), out);
+         }
+         return outs.back();
+     }
+@@ -4763,6 +4773,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, 1024, 1,
+         false, false, "swiglu"));
+     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, 1, false, false, "bias"));
++    for (int64_t n : { 1, 2, 3, 4, 5 }) {
++        test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(6, GGML_TYPE_Q8_0), 3072, n, false, false, "concat"));
++    }
+ 
+     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
+ 

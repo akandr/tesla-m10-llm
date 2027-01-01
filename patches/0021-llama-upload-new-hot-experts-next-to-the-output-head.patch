@@ -1,0 +1,302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:55 +0100
+Subject: [PATCH] llama: upload new hot experts next to the output head
+
+A GM107 has one copy engine. The uploads held back the copy of the
+logits, and the host waited up to 2.5 ms for it.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/include/ggml-backend.h           |  7 +++++++
+ ggml/src/ggml-backend-impl.h          |  6 ++++--
+ ggml/src/ggml-backend-meta.cpp        |  4 ++--
+ ggml/src/ggml-backend.cpp             | 15 ++++++++++++++-
+ ggml/src/ggml-cuda/common-context.cuh |  3 ++-
+ ggml/src/ggml-cuda/ggml-cuda.cu       | 21 +++++++++++++++++----
+ src/llama-context.cpp                 |  7 ++++++-
+ src/llama-context.h                   |  1 +
+ src/llama-model.cpp                   | 21 ++++++++++++++++++++-
+ src/llama-model.h                     |  3 ++-
+ 10 files changed, 75 insertions(+), 13 deletions(-)
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index f0ed1f6..e2be54f 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -132,6 +132,13 @@ extern "C" {
+     GGML_API void                 ggml_backend_event_synchronize(ggml_backend_event_t event);
+     GGML_API void                 ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event);
+ 
++    // The asynchronous writes between begin and end run next to the other work, with after_work they start after the work
++    // queued so far. ggml_backend_upload_wait makes the work queued after it wait for them. begin returns false if the
++    // backend has no queue for uploads, the writes then stay in order with the other work.
++    GGML_API bool ggml_backend_upload_begin(ggml_backend_t backend, bool after_work);
++    GGML_API void ggml_backend_upload_end  (ggml_backend_t backend);
++    GGML_API void ggml_backend_upload_wait (ggml_backend_t backend);
++
+     //
+     // Backend device
+     //
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index 3f4e418..9974e91 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -175,13 +175,15 @@ extern "C" {
+ 
+         // (optional) uploads next to the computation
+         // between upload_begin and upload_end the asynchronous tensor writes go to a queue of their own
++        // after_work: the writes start after the work in the computation queue
+         // upload_wait makes the computation queue wait for the writes that ended with the same slot
+-        bool (*upload_begin)(ggml_backend_t backend);
++        bool (*upload_begin)(ggml_backend_t backend, bool after_work);
+         void (*upload_end)  (ggml_backend_t backend, int slot);
+         void (*upload_wait) (ggml_backend_t backend, int slot);
+     };
+ 
+-#define GGML_BACKEND_UPLOAD_SLOTS 4
++#define GGML_BACKEND_UPLOAD_SLOTS     4 // of the scheduler
++#define GGML_BACKEND_UPLOAD_SLOT_USER 4 // of ggml_backend_upload_begin
+ 
+     struct ggml_backend {
+         ggml_guid_t guid;
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 774e52e..016ddf8 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -3406,7 +3406,7 @@ static void ggml_backend_meta_graph_optimize(
+ }
+ 
+ // the upload queues of the simple backends (ggml_backend_i::upload_begin)
+-static bool ggml_backend_meta_upload_begin(ggml_backend_t backend) {
++static bool ggml_backend_meta_upload_begin(ggml_backend_t backend, bool after_work) {
+     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+     for (size_t j = 0; j < n_backends; j++) {
+         const ggml_backend_i & iface = ggml_backend_meta_simple_backend(backend, j)->iface;
+@@ -3416,7 +3416,7 @@ static bool ggml_backend_meta_upload_begin(ggml_backend_t backend) {
+     }
+     for (size_t j = 0; j < n_backends; j++) {
+         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+-        const bool ok = simple_backend->iface.upload_begin(simple_backend);
++        const bool ok = simple_backend->iface.upload_begin(simple_backend, after_work);
+         GGML_ASSERT(ok);
+     }
+     return true;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ce7b2bc..aa50568 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -973,6 +973,19 @@ void ggml_backend_event_synchronize(ggml_backend_event_t event) {
+     event->device->iface.event_synchronize(event->device, event);
+ }
+ 
++bool ggml_backend_upload_begin(ggml_backend_t backend, bool after_work) {
++    GGML_ASSERT(backend);
++    return backend->iface.upload_begin != NULL && backend->iface.upload_begin(backend, after_work);
++}
++
++void ggml_backend_upload_end(ggml_backend_t backend) {
++    backend->iface.upload_end(backend, GGML_BACKEND_UPLOAD_SLOT_USER);
++}
++
++void ggml_backend_upload_wait(ggml_backend_t backend) {
++    backend->iface.upload_wait(backend, GGML_BACKEND_UPLOAD_SLOT_USER);
++}
++
+ void ggml_backend_event_wait(ggml_backend_t backend, ggml_backend_event_t event) {
+     GGML_ASSERT(backend);
+     GGML_ASSERT(backend->iface.event_wait != NULL);
+@@ -2541,7 +2554,7 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+ static bool ggml_backend_sched_early_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, int input_id) {
+     struct ggml_backend_sched_split_input * input = &split->inputs[input_id];
+     ggml_backend_t backend = sched->backends[split->backend_id];
+-    if (!backend->iface.upload_begin(backend)) {
++    if (!backend->iface.upload_begin(backend, /*after_work =*/ false)) {
+         return false;
+     }
+     sched->in_early_copy = true;
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 03de2a8..f628578 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -188,7 +188,8 @@ struct ggml_backend_cuda_context {
+ 
+     // uploads next to the computation (ggml_backend_i::upload_begin)
+     cudaStream_t upload_stream    = nullptr;
+-    cudaEvent_t  upload_events[4] = {};
++    cudaEvent_t  upload_events[5] = {}; // GGML_BACKEND_UPLOAD_SLOTS and the slot of ggml_backend_upload_begin
++    cudaEvent_t  upload_after     = nullptr;
+     bool         uploading        = false;
+ 
+     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1962043..6fe5ded 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1144,7 +1144,12 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+             CUDA_CHECK(cudaEventDestroy(event));
+         }
+     }
++    if (upload_after != nullptr) {
++        CUDA_CHECK(cudaEventDestroy(upload_after));
++    }
+     if (upload_stream != nullptr) {
++        // the memory it writes can be freed next
++        CUDA_CHECK(cudaStreamSynchronize(upload_stream));
+         CUDA_CHECK(cudaStreamDestroy(upload_stream));
+     }
+     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
+@@ -2550,21 +2555,29 @@ static cudaStream_t ggml_cuda_set_tensor_stream(ggml_backend_cuda_context * cuda
+     return cuda_ctx->uploading ? cuda_ctx->upload_stream : cuda_ctx->stream();
+ }
+ 
+-static_assert(sizeof(ggml_backend_cuda_context::upload_events)/sizeof(cudaEvent_t) == GGML_BACKEND_UPLOAD_SLOTS, "upload slots");
++static_assert(sizeof(ggml_backend_cuda_context::upload_events)/sizeof(cudaEvent_t) == GGML_BACKEND_UPLOAD_SLOT_USER + 1, "upload slots");
+ 
+-static bool ggml_backend_cuda_upload_begin(ggml_backend_t backend) {
++static bool ggml_backend_cuda_upload_begin(ggml_backend_t backend, bool after_work) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+     if (cuda_ctx->upload_stream == nullptr) {
+         ggml_cuda_set_device(cuda_ctx->device);
+         CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->upload_stream, cudaStreamNonBlocking));
+     }
++    if (after_work) {
++        if (cuda_ctx->upload_after == nullptr) {
++            ggml_cuda_set_device(cuda_ctx->device);
++            CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->upload_after, cudaEventDisableTiming));
++        }
++        CUDA_CHECK(cudaEventRecord(cuda_ctx->upload_after, cuda_ctx->stream()));
++        CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->upload_stream, cuda_ctx->upload_after, 0));
++    }
+     cuda_ctx->uploading = true;
+     return true;
+ }
+ 
+ static void ggml_backend_cuda_upload_end(ggml_backend_t backend, int slot) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+-    GGML_ASSERT(cuda_ctx->uploading && slot >= 0 && slot < GGML_BACKEND_UPLOAD_SLOTS);
++    GGML_ASSERT(cuda_ctx->uploading && slot >= 0 && slot <= GGML_BACKEND_UPLOAD_SLOT_USER);
+     if (cuda_ctx->upload_events[slot] == nullptr) {
+         ggml_cuda_set_device(cuda_ctx->device);
+         CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->upload_events[slot], cudaEventDisableTiming));
+@@ -2575,7 +2588,7 @@ static void ggml_backend_cuda_upload_end(ggml_backend_t backend, int slot) {
+ 
+ static void ggml_backend_cuda_upload_wait(ggml_backend_t backend, int slot) {
+     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+-    GGML_ASSERT(slot >= 0 && slot < GGML_BACKEND_UPLOAD_SLOTS && cuda_ctx->upload_events[slot] != nullptr);
++    GGML_ASSERT(slot >= 0 && slot <= GGML_BACKEND_UPLOAD_SLOT_USER && cuda_ctx->upload_events[slot] != nullptr);
+     CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->upload_events[slot], 0));
+ }
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index d6529ad..fe41937 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2216,6 +2216,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    for (ggml_backend_t backend : moe_hot_uploads) {
++        ggml_backend_upload_wait(backend);
++    }
++    moe_hot_uploads.clear();
++
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+@@ -2225,7 +2230,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+     if (!model.moe_hot.empty()) {
+         // the host ops of all layers have run when the last split is launched
+-        model.moe_hot_adapt(backend_ptrs.data(), backend_ptrs.size());
++        model.moe_hot_adapt(backend_ptrs.data(), backend_ptrs.size(), moe_hot_uploads);
+     }
+ 
+     ret = GGML_STATUS_SUCCESS;
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3a6bb23..041e89b 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -484,6 +484,7 @@ private:
+ 
+     // pointers and buffer types used for the compute buffer of each backend
+     std::vector<ggml_backend_t>             backend_ptrs;
++    std::vector<ggml_backend_t>             moe_hot_uploads; // see llama_model::moe_hot_adapt
+     std::vector<ggml_backend_buffer_type_t> backend_buft;
+     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index d377baa..c00ce06 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2501,7 +2501,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+ // The copied experts follow the routing: the host op of the graph has stored the experts of the last batch in seen.
+ // A host expert replaces the copied expert with the lowest score when its own score is higher by a margin.
+-void llama_model::moe_hot_adapt(ggml_backend_t * backends, size_t n_backends) const {
++void llama_model::moe_hot_adapt(ggml_backend_t * backends, size_t n_backends, std::vector<ggml_backend_t> & uploads) const {
+     static const int   n_max  = getenv("LLAMA_MOE_HOT_ADAPT")  ? atoi(getenv("LLAMA_MOE_HOT_ADAPT"))  : 0;
+     // One replacement costs the time of about 3 hits (host memory rate over upload rate on the Tesla M10).
+     // Margin 4 with decay 0.98 is within 0.1% of the best of 25 simulated settings on a stream of 8 prompts
+@@ -2509,6 +2509,13 @@ void llama_model::moe_hot_adapt(ggml_backend_t * backends, size_t n_backends) co
+     static const float margin = getenv("LLAMA_MOE_HOT_MARGIN") ? (float) atof(getenv("LLAMA_MOE_HOT_MARGIN")) : 4.0f;
+     static const float decay  = getenv("LLAMA_MOE_HOT_DECAY")  ? (float) atof(getenv("LLAMA_MOE_HOT_DECAY"))  : 0.98f;
+ 
++    const moe_hot_layer * last = nullptr;
++    for (const auto & layer : moe_hot) {
++        if (!layer.seen.empty()) {
++            last = &layer;
++        }
++    }
++
+     for (auto & layer : moe_hot) {
+         if (layer.seen.empty()) {
+             continue;
+@@ -2536,6 +2543,7 @@ void llama_model::moe_hot_adapt(ggml_backend_t * backends, size_t n_backends) co
+ 
+         const int32_t n_expert = (int32_t) layer.slot_of.size();
+         bool changed = false;
++        bool upload  = false;
+         for (int k = 0; k < n_max; ++k) {
+             int32_t best = -1;
+             int32_t worst = -1;
+@@ -2551,6 +2559,11 @@ void llama_model::moe_hot_adapt(ggml_backend_t * backends, size_t n_backends) co
+             if (best < 0 || worst < 0 || layer.score[best] <= layer.score[worst] + margin) {
+                 break;
+             }
++            // Up to 2.5 ms of copies on the Tesla M10, next to the output head of the model. Only the last layer can still
++            // use its copies: the host has read the experts of the last layer, and the devices compute them after the others.
++            if (!changed && backend != nullptr) {
++                upload = ggml_backend_upload_begin(backend, /*after_work =*/ &layer == last);
++            }
+             const int32_t slot = layer.slot_of[worst];
+             layer.slot_of[worst] = -1;
+             layer.slot_of[best]  = slot;
+@@ -2566,6 +2579,12 @@ void llama_model::moe_hot_adapt(ggml_backend_t * backends, size_t n_backends) co
+             layer.n_swaps++;
+             changed = true;
+         }
++        if (upload) {
++            ggml_backend_upload_end(backend);
++            if (std::find(uploads.begin(), uploads.end(), backend) == uploads.end()) {
++                uploads.push_back(backend);
++            }
++        }
+         if (changed) {
+             // the device copies this pageable memory before the call returns
+             ggml_backend_tensor_set(layer.slot_map, layer.slot_of.data(), 0, layer.slot_of.size()*sizeof(int32_t));
+diff --git a/src/llama-model.h b/src/llama-model.h
+index 46b5f23..77ea6ba 100644
+--- a/src/llama-model.h
++++ b/src/llama-model.h
+@@ -857,7 +857,8 @@ struct llama_model {
+     std::vector<ggml_tensor *> down_cols; // by layer, the down experts by columns (LLAMA_MOE_DOWN_COLS), null if by rows
+ 
+     // LLAMA_MOE_HOT_ADAPT=n: after a batch replace up to n copied experts per layer with host experts that are called more
+-    void moe_hot_adapt(ggml_backend_t * backends, size_t n_backends) const;
++    // uploads: the backends with uploads that the next graph has to wait for, see ggml_backend_upload_begin
++    void moe_hot_adapt(ggml_backend_t * backends, size_t n_backends, std::vector<ggml_backend_t> & uploads) const;
+     void moe_hot_report() const;
+ 
+     llama_weight_scales w_scales;

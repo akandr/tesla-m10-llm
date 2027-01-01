@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:55 +0100
+Subject: [PATCH] cuda: fuse the hyper-connection update of NemoChonk
+
+Four kernels with a few values per row ran 72 times per token batch.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/src/ggml-cuda/fusion.cu      | 86 +++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mm-small-k.cu  | 68 ++++++++++++++++++++++++
+ ggml/src/ggml-cuda/mm-small-k.cuh |  6 +++
+ src/models/nemochonk.cpp          |  2 +
+ tests/test-backend-ops/fusion.cpp | 40 ++++++++++++++
+ 5 files changed, 202 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index d5e4fcb..52c7a61 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1,3 +1,4 @@
++#include "mm-small-k.cuh"
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
+ #include "fusion.cuh"
+@@ -1994,6 +1995,75 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
+     }
+ }
+ 
++// The hyper-connections of NemoChonk: MUL_MAT(mix, streams), MUL_MAT(write, update), ADD and the MUL_MAT(read, streams)
++// of the next block, with a few values in each weight. Views can be between them.
++struct ggml_cuda_hc_update_match {
++    const ggml_tensor * mix    = nullptr; // MUL_MAT
++    const ggml_tensor * write  = nullptr; // MUL_MAT
++    ggml_tensor       * dst    = nullptr; // ADD
++    ggml_tensor       * read   = nullptr; // MUL_MAT, null if another node follows
++    int                 n_dst  = 0;       // number of nodes up to dst
++    int                 n_read = 0;       // number of nodes up to read
++};
++
++static bool ggml_cuda_match_hc_update(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_update_match & match) {
++    const ggml_op ops[4] = { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_ADD, GGML_OP_MUL_MAT };
++    int idxs[4];
++    int n = 0;
++    for (int j = i; j < cgraph->n_nodes && n < 4; ++j) {
++        const ggml_tensor * node = cgraph->nodes[j];
++        if (ggml_cuda_is_view_or_noop(node)) {
++            continue;
++        }
++        if (node->op != ops[n] || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
++                (node->op == GGML_OP_MUL_MAT && !ggml_cuda_should_use_mm_small_k(node->src[0], node->src[1], node))) {
++            break;
++        }
++        idxs[n++] = j;
++    }
++    if (n < 3 || idxs[0] != i) {
++        return false;
++    }
++    const ggml_tensor * mix   = cgraph->nodes[idxs[0]];
++    const ggml_tensor * write = cgraph->nodes[idxs[1]];
++    ggml_tensor       * dst   = cgraph->nodes[idxs[2]];
++    const int64_t       s     = dst->ne[0];
++    if (dst->src[0] != mix || dst->src[1] != write || dst->type != GGML_TYPE_F32 || s < 2 || s > MM_SMALL_K_MAX_STREAMS ||
++            mix->src[0]->ne[0] != s || !ggml_are_same_shape(mix, dst) || !ggml_are_same_shape(write, dst) || write->src[0]->ne[0] != 1 ||
++            dst->nb[0] != sizeof(float) || dst->ne[1] > INT32_MAX / MM_SMALL_K_MAX_STREAMS ||
++            !ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, &idxs[2], 1)) {
++        return false;
++    }
++    match.mix   = mix;
++    match.write = write;
++    match.dst   = dst;
++    match.n_dst = idxs[2] - i + 1;
++    if (n == 4 && cgraph->nodes[idxs[3]]->src[1] == dst && cgraph->nodes[idxs[3]]->ne[0] == 1) {
++        match.read   = cgraph->nodes[idxs[3]];
++        match.n_read = idxs[3] - i + 1;
++    }
++    return true;
++}
++
++static int ggml_cuda_try_fuse_hc_update(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    ggml_cuda_hc_update_match m;
++    if (!ggml_cuda_match_hc_update(cgraph, i, m)) {
++        return 0;
++    }
++    const ggml_tensor * streams = m.mix->src[1];
++    const ggml_tensor * update  = m.write->src[1];
++    // a thread reads its column of the inputs before it writes the outputs
++    const auto conflict = [](const ggml_tensor * out, const ggml_tensor * in) {
++        return !(out->data == in->data && out->nb[1] == in->nb[1]) && ggml_cuda_tensors_overlap(out, in);
++    };
++    if (conflict(m.dst, streams) || conflict(m.dst, update)) {
++        return 0;
++    }
++    const bool read = m.read != nullptr && !conflict(m.read, streams) && !conflict(m.read, update) && !ggml_cuda_tensors_overlap(m.read, m.dst);
++    ggml_cuda_hc_update(*cuda_ctx, m.mix->src[0], streams, m.write->src[0], update, m.dst, read ? m.read->src[0] : nullptr, read ? m.read : nullptr);
++    return (read ? m.n_read : m.n_dst) - 1;
++}
++
+ // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
+ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+@@ -2232,6 +2302,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    if (node->op == GGML_OP_MUL_MAT) {
++        if (int n = ggml_cuda_try_fuse_hc_update(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
+     if (node->op == GGML_OP_GET_ROWS) {
+         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
+             return n;
+@@ -2868,6 +2944,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+             }
+         }
+ 
++        // Keep the inputs of the fused hyper-connection update alive so that its outputs cannot alias them.
++        ggml_cuda_hc_update_match hc_update;
++        if (ggml_cuda_match_hc_update(cgraph, i, hc_update)) {
++            for (const ggml_tensor * t : { hc_update.mix->src[1], hc_update.write->src[1] }) {
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), hc_update.read ? hc_update.read : hc_update.dst);
++            }
++            i += hc_update.n_dst - 1;
++            continue;
++        }
++
+         // Keep the inputs of the fused depth mix alive until its output so that they cannot alias it.
+         ggml_cuda_depth_mix_match depth_mix;
+         if (const int n = ggml_cuda_match_depth_mix(cgraph, i, depth_mix)) {
+diff --git a/ggml/src/ggml-cuda/mm-small-k.cu b/ggml/src/ggml-cuda/mm-small-k.cu
+index c19b415..33df5fb 100644
+--- a/ggml/src/ggml-cuda/mm-small-k.cu
++++ b/ggml/src/ggml-cuda/mm-small-k.cu
+@@ -94,3 +94,71 @@ void ggml_cuda_mul_mat_small_k(ggml_backend_cuda_context & ctx, const ggml_tenso
+             GGML_ABORT("fatal error");
+     }
+ }
++
++static __device__ __forceinline__ float hc_weight(const void * __restrict__ w, const ggml_type type, const int i) {
++    switch (type) {
++        case GGML_TYPE_F16:  return ggml_cuda_cast<float>(((const half        *) w)[i]);
++        case GGML_TYPE_BF16: return ggml_cuda_cast<float>(((const nv_bfloat16 *) w)[i]);
++        default:             return ((const float *) w)[i];
++    }
++}
++
++// the arithmetic of two mul_mat_small_k, an addition and a third mul_mat_small_k, one thread per column of the streams
++// dst can be in place of the streams: a thread needs all of its inputs for the first output
++template <int S>
++static __global__ void hc_update(
++        const void * __restrict__ mix, const ggml_type type_mix, const int stride_mix, const void * __restrict__ write, const ggml_type type_write, const int stride_write,
++        const void * __restrict__ read, const ggml_type type_read,
++        const float * __restrict__ streams, const float * __restrict__ update, float * dst, float * out, const int n, const int stride_streams, const int stride_update, const int stride_dst, const int stride_out) {
++    const int i = blockIdx.x*blockDim.x + threadIdx.x;
++    if (i >= n) {
++        return;
++    }
++    float s[S];
++#pragma unroll
++    for (int k = 0; k < S; ++k) {
++        s[k] = streams[i*stride_streams + k];
++    }
++    const float u = update[i*stride_update];
++
++    float sum[S];
++#pragma unroll
++    for (int m = 0; m < S; ++m) {
++        float acc = 0.0f;
++#pragma unroll
++        for (int k = 0; k < S; ++k) {
++            acc += hc_weight(mix, type_mix, m*stride_mix + k) * s[k];
++        }
++        sum[m] = acc + hc_weight(write, type_write, m*stride_write) * u;
++        dst[i*stride_dst + m] = sum[m];
++    }
++    if (out != nullptr) {
++        float acc = 0.0f;
++#pragma unroll
++        for (int k = 0; k < S; ++k) {
++            acc += hc_weight(read, type_read, k) * sum[k];
++        }
++        out[i*stride_out] = acc;
++    }
++}
++
++void ggml_cuda_hc_update(ggml_backend_cuda_context & ctx, const ggml_tensor * mix, const ggml_tensor * streams, const ggml_tensor * write,
++        const ggml_tensor * update, ggml_tensor * dst, const ggml_tensor * read, ggml_tensor * out) {
++    const int n = dst->ne[1];
++    constexpr int block_size = 256;
++    const dim3 grid((n + block_size - 1) / block_size);
++    const auto launch = [&](auto * kernel) {
++        kernel<<<grid, block_size, 0, ctx.stream()>>>(
++            mix->data, mix->type, (int) (mix->nb[1] / ggml_type_size(mix->type)), write->data, write->type, (int) (write->nb[1] / ggml_type_size(write->type)),
++            read ? read->data : nullptr, read ? read->type : GGML_TYPE_F32,
++            (const float *) streams->data, (const float *) update->data, (float *) dst->data, out ? (float *) out->data : nullptr, n,
++            (int) (streams->nb[1] / sizeof(float)), (int) (update->nb[1] / sizeof(float)), (int) (dst->nb[1] / sizeof(float)), out ? (int) (out->nb[1] / sizeof(float)) : 0);
++    };
++    switch (dst->ne[0]) {
++        case 2: launch(hc_update<2>); break;
++        case 3: launch(hc_update<3>); break;
++        case 4: launch(hc_update<4>); break;
++        default: GGML_ABORT("fatal error");
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/mm-small-k.cuh b/ggml/src/ggml-cuda/mm-small-k.cuh
+index d878861..0fafff1 100644
+--- a/ggml/src/ggml-cuda/mm-small-k.cuh
++++ b/ggml/src/ggml-cuda/mm-small-k.cuh
+@@ -9,3 +9,9 @@
+ bool ggml_cuda_should_use_mm_small_k(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+ 
+ void ggml_cuda_mul_mat_small_k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
++
++// streams = mix @ streams + write @ update, and out = read @ streams if out is not null
++// The streams have ne[0] <= MM_SMALL_K_MAX_STREAMS, the operands follow ggml_cuda_should_use_mm_small_k.
++#define MM_SMALL_K_MAX_STREAMS 4
++void ggml_cuda_hc_update(ggml_backend_cuda_context & ctx, const ggml_tensor * mix, const ggml_tensor * streams, const ggml_tensor * write,
++        const ggml_tensor * update, ggml_tensor * dst, const ggml_tensor * read, ggml_tensor * out);
+diff --git a/src/models/nemochonk.cpp b/src/models/nemochonk.cpp
+index 7af6636..fe8e70f 100644
+--- a/src/models/nemochonk.cpp
++++ b/src/models/nemochonk.cpp
+@@ -249,6 +249,8 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
+         return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+     };
+     auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
++        // the CUDA backend computes the nodes of the update and the next read in one kernel if they follow each other
++        ggml_build_forward_expand(gf, update);
+         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
+         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
+         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 8d46c38..f825d57 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -2683,6 +2683,37 @@ struct test_mul_mat_group : public test_case {
+     }
+ };
+ 
++// the update of hyper-connection streams, streams = mix @ streams + write @ update, and the read of the next block
++struct test_hc_update : public test_case {
++    const ggml_type type;
++    const int64_t   s; // number of streams
++    const int64_t   n;
++    const bool      read;
++    std::vector<ggml_tensor *> outs;
++
++    test_hc_update(ggml_type type, int64_t s, int64_t n, bool read) : type(type), s(s), n(n), read(read) {}
++
++    std::string vars() override { return VARS_TO_STR4(type, s, n, read); }
++    std::string op_desc(ggml_tensor *) override { return "HC_UPDATE"; }
++    bool run_whole_graph() override { return true; }
++    std::vector<ggml_tensor *> fusion_test_nodes() override { return outs; }
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s, n);
++        ggml_tensor * update  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
++        ggml_tensor * mix     = ggml_new_tensor_2d(ctx, type, s, s);
++        ggml_tensor * write   = ggml_new_tensor_2d(ctx, type, 1, s);
++        // an operation in front, so that the streams are not a leaf of the graph
++        streams = ggml_scale(ctx, streams, 0.5f);
++        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat(ctx, mix, streams), ggml_mul_mat(ctx, write, update));
++        outs = { out };
++        if (read) {
++            outs.push_back(ggml_mul_mat(ctx, ggml_new_tensor_1d(ctx, type, s), out));
++        }
++        return outs.back();
++    }
++};
++
+ // top_k over rows like log-probabilities: distinct negative values, fewer
+ // than k +inf (none for k = 1, so the expected indices are unique) and many
+ // -inf (masked tokens)
+@@ -4773,6 +4804,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+     test_cases.emplace_back(new test_mul_mat_group({ GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q4_K }, 1024, 1,
+         false, false, "swiglu"));
+     test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(3, GGML_TYPE_Q8_0), 1024, 1, false, false, "bias"));
++
++    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
++        for (int64_t s : { 2, 3, 4 }) {
++            for (bool read : { false, true }) {
++                test_cases.emplace_back(new test_hc_update(type, s, 6144, read));
++                test_cases.emplace_back(new test_hc_update(type, s, 100, read));
++            }
++        }
++    }
+     for (int64_t n : { 1, 2, 3, 4, 5 }) {
+         test_cases.emplace_back(new test_mul_mat_group(std::vector<ggml_type>(6, GGML_TYPE_Q8_0), 3072, n, false, false, "concat"));
+     }

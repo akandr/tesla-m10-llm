@@ -147,5 +147,21 @@
   "env": {
    "LLAMA_MOE_DOWN_COLS": 1
   }
+ },
+ "12 one launch per input, cheaper drafts": {
+  "base": "11 zeros skipped, longer queue",
+  "env": {
+   "GGML_CUDA_AR_E6M9_THRESHOLD": 1,
+   "LLAMA_MTP_MERGE_CATCH_UP": 1,
+   "LLAMA_MTP_HEAD_IDS": "{repo}/config/nemochonk-draft-ids.txt"
+  }
+ },
+ "13 drafts of 1 to 3 tokens": {
+  "base": "12 one launch per input, cheaper drafts",
+  "env": {
+   "LLAMA_MTP_P_NEXT": 0.95,
+   "LLAMA_GRAPH_SLOTS": 6
+  },
+  "args": "--spec-draft-n-max 3"
  }
 }

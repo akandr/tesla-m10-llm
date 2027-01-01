@@ -1,0 +1,413 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:56 +0100
+Subject: [PATCH] llama: keep a graph for every small batch size
+
+A draft of another length rebuilt the graph and the subgraphs of all
+GPUs, up to 30 ms per step. Every batch size up to LLAMA_GRAPH_SLOTS now
+has a scheduler, and the meta backend keeps the views of each scheduler.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/src/ggml-backend-impl.h   |  4 ++
+ ggml/src/ggml-backend-meta.cpp | 89 +++++++++++++++++++++++-----------
+ ggml/src/ggml-backend.cpp      | 38 +++++++++++++++
+ src/llama-context.cpp          | 51 +++++++++++++++++++
+ src/llama-context.h            | 14 ++++++
+ 5 files changed, 168 insertions(+), 28 deletions(-)
+
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index 9974e91..dd61bfb 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -182,6 +182,10 @@ extern "C" {
+         void (*upload_wait) (ggml_backend_t backend, int slot);
+     };
+ 
++    // The owner of the graphs that this thread allocates and computes, 0 if none. A new graph of an owner replaces its
++    // last one, the graphs of different owners live side by side. Every scheduler is an owner.
++    GGML_API uint64_t ggml_backend_graph_owner(void);
++
+ #define GGML_BACKEND_UPLOAD_SLOTS     4 // of the scheduler
+ #define GGML_BACKEND_UPLOAD_SLOT_USER 4 // of ggml_backend_upload_begin
+ 
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 63f5790..34df8c4 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -611,6 +611,17 @@ struct ggml_backend_meta_simple_tensor_container {
+     ggml_backend_meta_simple_tensor_container() {}
+ };
+ 
++// The slices of the external views of one graph owner, see stc_static.
++struct ggml_backend_meta_view_slices {
++    ggml_backend_meta_simple_tensor_container stc[2];
++    int index      = 0;
++    int index_next = 0;
++
++    // Counts the tensor allocations of the owner in the buffer. A new allocation ends the life of the simple tensors
++    // that its earlier graphs point to. Shared with the graph states, which can outlive the buffer.
++    std::shared_ptr<std::atomic<uint64_t>> alloc_epoch = std::make_shared<std::atomic<uint64_t>>(0);
++};
++
+ struct ggml_backend_meta_buffer_context {
+     // FIXME
+     // Most tensors can simply be stored statically in their own buffer.
+@@ -620,15 +631,11 @@ struct ggml_backend_meta_buffer_context {
+     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
+     //     currently not possible due to graph-external operations in the backend scheduler.
+     ggml_backend_meta_simple_tensor_container stc_static;
+-    ggml_backend_meta_simple_tensor_container stc_compute[2];
+-    int stc_compute_index      = 0;
+-    int stc_compute_index_next = 0;
++    // One set per owner (ggml_backend_graph_owner), so that the graphs of several schedulers can be reused in turn.
++    std::map<uint64_t, ggml_backend_meta_view_slices> view_slices;
++    ggml_init_params params_compute;
+     std::vector<ggml_backend_buffer_ptr> bufs;
+ 
+-    // Counts the tensor allocations in this buffer. A new allocation ends the life of the simple tensors
+-    // that the graphs computed before it point to. Shared with the graph states, which can outlive the buffer.
+-    std::shared_ptr<std::atomic<uint64_t>> alloc_epoch = std::make_shared<std::atomic<uint64_t>>(0);
+-
+     // FIXME
+     // The size of the split state cache is unbounded and can theoretically grow infinitely large.
+     // However, it is also expensive to build and clearing it on every rebuild in ggml_backend_meta_graph_compute is too expensive.
+@@ -639,10 +646,9 @@ struct ggml_backend_meta_buffer_context {
+ 
+     ggml_backend_meta_buffer_context(
+             ggml_backend_meta_simple_tensor_container & stc_static,
+-            ggml_backend_meta_simple_tensor_container & stc_compute_0,
+-            ggml_backend_meta_simple_tensor_container & stc_compute_1,
++            const ggml_init_params & params_compute,
+             const std::vector<ggml_backend_buffer_t> & bufs)
+-            : stc_static(std::move(stc_static)), stc_compute{std::move(stc_compute_0), std::move(stc_compute_1)} {
++            : stc_static(std::move(stc_static)), params_compute(params_compute) {
+         this->bufs.reserve(bufs.size());
+         for (ggml_backend_buffer_t buf : bufs) {
+             this->bufs.emplace_back(buf);
+@@ -652,14 +658,36 @@ struct ggml_backend_meta_buffer_context {
+     }
+ 
+     ~ggml_backend_meta_buffer_context() {
+-        alloc_epoch->fetch_add(1, std::memory_order_relaxed);
++        for (auto & [owner, slices] : view_slices) {
++            slices.alloc_epoch->fetch_add(1, std::memory_order_relaxed);
++        }
++    }
++
++    ggml_backend_meta_view_slices & get_view_slices(uint64_t owner) {
++        auto it = view_slices.find(owner);
++        if (it == view_slices.end()) {
++            it = view_slices.emplace(owner, ggml_backend_meta_view_slices()).first;
++            for (auto & stc : it->second.stc) {
++                stc = ggml_backend_meta_simple_tensor_container(params_compute, bufs.size());
++            }
++        }
++        return it->second;
+     }
+ 
+     ggml_backend_meta_simple_tensor_container & get_simple_tensor_container(const ggml_tensor * tensor) {
+         if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
+             return stc_static;
+         }
+-        return stc_compute[stc_compute_index];
++        ggml_backend_meta_view_slices & own = get_view_slices(ggml_backend_graph_owner());
++        if (own.stc[own.index].simple_tensors.find(tensor) == own.stc[own.index].simple_tensors.end()) {
++            // e.g. a result of a scheduler that is read outside of it
++            for (auto & [owner, slices] : view_slices) {
++                if (slices.stc[slices.index].simple_tensors.find(tensor) != slices.stc[slices.index].simple_tensors.end()) {
++                    return slices.stc[slices.index];
++                }
++            }
++        }
++        return own.stc[own.index];
+     }
+ };
+ 
+@@ -1893,9 +1921,11 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
+ static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
+     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
+     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
+-    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+-    buf_ctx->alloc_epoch->fetch_add(1, std::memory_order_relaxed);
+-    return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
++    ggml_backend_meta_view_slices & slices = buf_ctx->get_view_slices(ggml_backend_graph_owner());
++    slices.index = slices.index_next;
++    slices.alloc_epoch->fetch_add(1, std::memory_order_relaxed);
++    const bool is_static = buf_ctx->stc_static.simple_tensors.find(tensor) != buf_ctx->stc_static.simple_tensors.end();
++    return ggml_backend_meta_buffer_init_tensor_impl(is_static ? buf_ctx->stc_static : slices.stc[slices.index], tensor);
+ }
+ 
+ static void ggml_backend_meta_buffer_memset_tensor(
+@@ -2406,8 +2436,6 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
+         /*.no_alloc   =*/ true,
+     };
+     ggml_backend_meta_simple_tensor_container stc_static;
+-    ggml_backend_meta_simple_tensor_container stc_compute_0(params, n_simple_bufts);
+-    ggml_backend_meta_simple_tensor_container stc_compute_1(params, n_simple_bufts);
+ 
+     size_t max_size = 0;
+     std::vector<ggml_backend_buffer_t> bufs;
+@@ -2417,7 +2445,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
+         GGML_ASSERT(bufs.back() != nullptr);
+         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
+     }
+-    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
++    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, params, bufs);
+ 
+     return ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, buf_ctx, max_size);
+ }
+@@ -2437,12 +2465,10 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
+         /*.mem_buffer =*/ nullptr,
+         /*.no_alloc   =*/ true,
+     };
+-    ggml_backend_meta_simple_tensor_container stc_static   (params_static,  n_simple_bufts);
+-    ggml_backend_meta_simple_tensor_container stc_compute_0(params_compute, n_simple_bufts);
+-    ggml_backend_meta_simple_tensor_container stc_compute_1(params_compute, n_simple_bufts);
++    ggml_backend_meta_simple_tensor_container stc_static(params_static, n_simple_bufts);
+ 
+     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
+-    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
++    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, params_compute, bufs);
+ 
+     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
+     for (int i = 0; i < n_tensors; i++) {
+@@ -2859,17 +2885,24 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+         }
+         for (ggml_backend_buffer_t buf : used_buffers) {
+             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
+-            buf_ctx->stc_compute_index_next = buf_ctx->stc_compute_index ^ 1;
+-            ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
+-            for (ggml_context_ptr & ctx : stc.ctxs) {
+-                ggml_reset(ctx.get());
++            // views allocated outside of a scheduler belong to owner 0 and end with the next rebuild of any graph
++            for (const uint64_t owner : std::set<uint64_t>{ 0, ggml_backend_graph_owner() }) {
++                if (owner == 0 && buf_ctx->view_slices.find(0) == buf_ctx->view_slices.end()) {
++                    continue;
++                }
++                ggml_backend_meta_view_slices & slices = buf_ctx->get_view_slices(owner);
++                slices.index_next = slices.index ^ 1;
++                ggml_backend_meta_simple_tensor_container & stc = slices.stc[slices.index_next];
++                for (ggml_context_ptr & ctx : stc.ctxs) {
++                    ggml_reset(ctx.get());
++                }
++                stc.simple_tensors.clear();
+             }
+-            stc.simple_tensors.clear();
+         }
+ 
+         backend_ctx->epochs.epochs.clear();
+         for (ggml_backend_buffer_t buf : used_buffers) {
+-            const auto & epoch = ((ggml_backend_meta_buffer_context *) buf->context)->alloc_epoch;
++            const auto & epoch = ((ggml_backend_meta_buffer_context *) buf->context)->get_view_slices(ggml_backend_graph_owner()).alloc_epoch;
+             backend_ctx->epochs.epochs.emplace_back(epoch, epoch->load(std::memory_order_relaxed));
+         }
+         size_t n_subgraphs  = 0;
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index aa50568..825ac2d 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -20,6 +20,8 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <algorithm>
++#include <mutex>
++#include <set>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -1227,7 +1229,38 @@ struct ggml_backend_sched_split {
+     bool early_mark;
+ };
+ 
++static thread_local uint64_t g_graph_owner = 0;
++
++uint64_t ggml_backend_graph_owner(void) {
++    return g_graph_owner;
++}
++
++struct ggml_backend_graph_owner_scope {
++    const uint64_t prev;
++    explicit ggml_backend_graph_owner_scope(uint64_t owner) : prev(g_graph_owner) { g_graph_owner = owner; }
++    ~ggml_backend_graph_owner_scope() { g_graph_owner = prev; }
++};
++
++// the lowest free id, so that the state of a freed scheduler is used again
++static std::mutex         g_graph_owners_mutex;
++static std::set<uint64_t> g_graph_owners;
++
++static uint64_t ggml_backend_graph_owner_new() {
++    std::lock_guard<std::mutex> lock(g_graph_owners_mutex);
++    uint64_t owner = 1;
++    while (!g_graph_owners.insert(owner).second) {
++        ++owner;
++    }
++    return owner;
++}
++
++static void ggml_backend_graph_owner_free(uint64_t owner) {
++    std::lock_guard<std::mutex> lock(g_graph_owners_mutex);
++    g_graph_owners.erase(owner);
++}
++
+ struct ggml_backend_sched {
++    uint64_t owner; // see ggml_backend_graph_owner
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
+ 
+@@ -2839,6 +2872,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
+     GGML_ASSERT(ggml_backend_dev_type(ggml_backend_get_device(backends[n_backends - 1])) == GGML_BACKEND_DEVICE_TYPE_CPU);
+ 
+     struct ggml_backend_sched * sched = (ggml_backend_sched *) calloc(1, sizeof(struct ggml_backend_sched));
++    sched->owner = ggml_backend_graph_owner_new();
+ 
+     const char * GGML_SCHED_DEBUG = getenv("GGML_SCHED_DEBUG");
+     sched->debug = GGML_SCHED_DEBUG ? atoi(GGML_SCHED_DEBUG) : 0;
+@@ -2928,6 +2962,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+     free(sched->context_buffer);
+     free(sched->graph.nodes);
+     free(sched->graph.leafs);
++    ggml_backend_graph_owner_free(sched->owner);
+     free(sched);
+ }
+ 
+@@ -2960,6 +2995,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
+ 
+ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
+     GGML_ASSERT(sched);
++    ggml_backend_graph_owner_scope scope(sched->owner);
+     ggml_backend_sched_fit_graph(sched, measure_graph);
+ 
+     ggml_backend_sched_synchronize(sched);
+@@ -3005,6 +3041,7 @@ bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
+ 
+ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     GGML_ASSERT(sched);
++    ggml_backend_graph_owner_scope scope(sched->owner);
+     ggml_backend_sched_fit_graph(sched, graph);
+     GGML_ASSERT(!sched->is_alloc);
+ 
+@@ -3030,6 +3067,7 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
+ 
+ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     GGML_ASSERT(sched);
++    ggml_backend_graph_owner_scope scope(sched->owner);
+     if (!sched->is_reset && !sched->is_alloc) {
+         ggml_backend_sched_reset(sched);
+     }
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 7621c4b..6da959e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1022,6 +1022,7 @@ void llama_context::sched_reserve() {
+     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
+ 
+     synchronize();
++    reset_graph_slots(/*free =*/ true);
+ 
+     const int64_t t_start_us = ggml_time_us();
+ 
+@@ -1326,6 +1327,8 @@ bool llama_context::memory_update(bool optimize) {
+                 }
+         }
+ 
++        reset_graph_slots(/*free =*/ false);
++
+         // reset the previous graph results to make sure that they won't be reused
+         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+         for (auto & res : gf_res_prev) {
+@@ -2146,6 +2149,47 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
++void llama_context::select_graph_slot(size_t slot) {
++    if (slot == graph_slot_cur) {
++        return;
++    }
++    for (graph_slot * s : { &graph_slots[graph_slot_cur], &graph_slots[slot] }) {
++        std::swap(sched,              s->sched);
++        std::swap(gf_res_prev,        s->gf_res_prev);
++        std::swap(gf_res_prev_active, s->gf_res_prev_active);
++    }
++    graph_slot_cur = slot;
++
++    if (!sched) {
++        sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                sched_params_cur.max_nodes, /*parallel =*/ false, sched_params_cur.op_offload));
++        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
++        ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
++        for (auto & res : gf_res_prev) {
++            res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
++        }
++    }
++}
++
++void llama_context::reset_graph_slots(bool free) {
++    if (graph_slots.empty()) {
++        return;
++    }
++    select_graph_slot(0);
++    for (size_t i = 1; i < graph_slots.size(); ++i) {
++        if (free) {
++            graph_slots[i] = {};
++            continue;
++        }
++        for (auto & res : graph_slots[i].gf_res_prev) {
++            if (res) {
++                res->reset();
++            }
++        }
++        graph_slots[i].gf_res_prev_active = nullptr;
++    }
++}
++
+ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+     if (mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+@@ -2153,6 +2197,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    static const int n_slots = getenv("LLAMA_GRAPH_SLOTS") ? atoi(getenv("LLAMA_GRAPH_SLOTS")) : 0;
++    if (n_slots > 0 && !cparams.pipeline_parallel && !moe_cache && !sched_child && ctx_children.empty()) {
++        graph_slots.resize(n_slots + 1);
++        select_graph_slot(ubatch.n_tokens < graph_slots.size() ? ubatch.n_tokens : 0);
++    }
++
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+@@ -3426,6 +3476,7 @@ ggml_cgraph * llama_context::graph_reserve(
+         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+     }
+ 
++    reset_graph_slots(/*free =*/ false);
+     ggml_backend_sched_reset(sched.get());
+ 
+     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 385a983..546a4a6 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -496,6 +496,20 @@ private:
+ 
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
++    // LLAMA_GRAPH_SLOTS=n: batches of up to n tokens have a scheduler with compute buffers of its own and a graph each, so
++    // drafts of changing length reuse their graphs. The members sched and gf_res_prev belong to the selected slot, slot 0
++    // is for all other batches.
++    struct graph_slot {
++        ggml_backend_sched_ptr              sched;
++        std::array<llm_graph_result_ptr, 2> gf_res_prev;
++        llm_graph_result *                  gf_res_prev_active = nullptr;
++    };
++    std::vector<graph_slot> graph_slots; // the entry of the selected slot is empty
++    size_t                  graph_slot_cur = 0;
++
++    void select_graph_slot(size_t slot);
++    void reset_graph_slots(bool free); // the graphs can no longer be reused. free: nor the schedulers
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 

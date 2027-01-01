@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:56 +0100
+Subject: [PATCH] cpu: prefetch the experts in the MXFP4 dot product
+
+The hardware prefetch stops at every page of 4 KiB. An expert is read in
+65 us with it, before 70 us.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/src/ggml-cpu/arch/x86/quants.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
+index 72a7519..d075cce 100644
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -1024,6 +1024,8 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+     __m256 accum2 = _mm256_setzero_ps();
+ 
+     for (; ib + 1 < nb; ib += 2) {
++        // Experts in host memory are read once per token. The hardware prefetch stops at every page of 4 KiB.
++        _mm_prefetch((const char *) (x + ib) + 2048, _MM_HINT_T0);
+         const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*)x[ib + 0].qs);
+         const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*)x[ib + 1].qs);
+         const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *)y[ib + 0].qs);

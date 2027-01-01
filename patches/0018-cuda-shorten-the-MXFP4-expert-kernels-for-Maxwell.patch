@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:55 +0100
+Subject: [PATCH] cuda: shorten the MXFP4 expert kernels for Maxwell
+
+A row of 768 weights has 24 blocks, and 16 threads per row left a
+quarter of them idle. VMAD on halves of a word runs at twice the rate of
+VMAD on bytes.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/src/ggml-cuda/mmcol.cu |  6 +++---
+ ggml/src/ggml-cuda/mmvq.cu  | 37 +++++++++++++++++++++++++------------
+ 2 files changed, 28 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmcol.cu b/ggml/src/ggml-cuda/mmcol.cu
+index 4667eba..46654e2 100644
+--- a/ggml/src/ggml-cuda/mmcol.cu
++++ b/ggml/src/ggml-cuda/mmcol.cu
+@@ -169,12 +169,12 @@ static void mul_mat_id_cols_launch(
+         const void * x, const float * y, const int32_t * ids, float * dst, const int64_t n_out, const int64_t n_used, const int64_t n_tok,
+         const int nb, const uint32_t stride_ids, const uint32_t stride_y1, const uint32_t stride_y2, const int ny1,
+         const uint32_t stride_dst1, const uint32_t stride_dst2, cudaStream_t stream) {
+-    // one or two tokens leave most of the GPU idle, so that more warps share a call
+-    const int  nwarps = n_tok <= 2 ? 8 : 1;
++    // few tokens leave most of the GPU idle, so that more warps share a call
++    const int  nwarps = n_tok == 1 ? 8 : n_tok <= 8 ? 4 : 1;
+     const dim3 block_nums(n_out/(256*W), n_used, n_tok);
+     const dim3 block_dims(32, nwarps);
+     const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, nwarps > 1 ? nwarps*8*W*32*sizeof(float) : 0, stream);
+-    ggml_cuda_kernel_launch(nwarps > 1 ? mul_mat_id_cols_mxfp4<8, W> : mul_mat_id_cols_mxfp4<1, W>, launch_params,
++    ggml_cuda_kernel_launch(nwarps == 8 ? mul_mat_id_cols_mxfp4<8, W> : nwarps == 4 ? mul_mat_id_cols_mxfp4<4, W> : mul_mat_id_cols_mxfp4<1, W>, launch_params,
+         x, y, ids, dst, nb, (int) (n_out/2), stride_ids, stride_y1, stride_y2, ny1, stride_dst1, stride_dst2);
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index c71bf2c..cbeaaf1 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1457,7 +1457,7 @@ static __device__ __forceinline__ void mmvq_mad_halves(int & sum, const uint32_t
+ // Like mul_mat_vec_q_moe for MXFP4 without fusion, with one thread per block of 32 weights.
+ // The texture unit of a Maxwell SM takes about 14 loads per clock at any width up to 4 bytes. A block has 17 bytes, so
+ // vec_dot_mxfp4_q8_1 reads the weights byte by byte. Five aligned words per block (the load of llama.cpp pull request
+-// 36172) need a quarter of the loads. A warp computes two groups of rows with 16 threads each.
++// 36172) need a quarter of the loads. A warp computes four groups of rows with 8 threads each.
+ template <int rows_per_group>
+ __launch_bounds__(MMVQ_MAX_BATCH_SIZE*32, 1)
+ static __global__ void mul_mat_vec_mxfp4_moe_wide(
+@@ -1471,9 +1471,11 @@ static __global__ void mul_mat_vec_mxfp4_moe_wide(
+     const int32_t  * GGML_CUDA_RESTRICT ids = ids_ptr;
+     float          * GGML_CUDA_RESTRICT dst = dst_ptr;
+ 
+-    constexpr int warp_size   = 32;
+-    constexpr int row_lanes   = 16;
+-    constexpr int y_words     = sizeof(block_q8_1)/4;
++    constexpr int   warp_size = 32;
++    constexpr int   row_lanes = 8; // rows of 768 weights have 24 blocks
++    constexpr int   y_words   = sizeof(block_q8_1)/4;
++    constexpr int   int_zero  = 0x4B400000; // the sums are kept in the mantissa of a float, which needs no conversion
++    constexpr float flt_zero  = 12582912.0f;
+     static_assert(sizeof(block_mxfp4) == 17 && y_words == 9, "wrong block sizes");
+ 
+     const uint32_t token_idx   = threadIdx.y;
+@@ -1504,7 +1506,7 @@ static __global__ void mul_mat_vec_mxfp4_moe_wide(
+         const uint32_t * y  = vy + y_words*(block_y + kb);
+         const uint32_t   ds = y[0];
+         const float      dy = 0.5f*__low2float(*(const half2 *) &ds);
+-        int qy[8];
++        uint32_t qy[8];
+ #pragma unroll
+         for (int k = 0; k < 8; ++k) {
+             qy[k] = y[1 + k];
+@@ -1519,16 +1521,27 @@ static __global__ void mul_mat_vec_mxfp4_moe_wide(
+             const uint32_t e     = (word >> (8*rem)) & 0xFF;
+             const uint32_t shift = 8*(rem + 1);
+ 
+-            int sumi = 0;
++            int sumi = int_zero;
+ #pragma unroll
+             for (int k = 0; k < 4; ++k) {
+                 const uint32_t next = x[1 + k];
+-                const int2     v    = get_int_from_table_16((int) __funnelshift_rc(word, next, shift), kvalues_mxfp4);
++                const uint32_t code = __funnelshift_rc(word, next, shift);
+                 word = next;
+-                sumi = ggml_cuda_dp4a(v.x, qy[k], sumi);
+-                sumi = ggml_cuda_dp4a(v.y, qy[k + 4], sumi);
++                // the values times 2. The nibbles belong to the weights 0, 16, 1, 17, ... of the block
++                const uint32_t mag = code & 0x77777777;
++                const uint32_t sel = ((code & 0x88888888) >> 1) + 0x32103210; // byte i of the positive or byte 4 + i, the negative value
++                const uint32_t p0  = __byte_perm(0x03020100, 0x0c080604, mag);
++                const uint32_t n0  = __byte_perm(0xfdfeff00, 0xf4f8fafc, mag);
++                const uint32_t p1  = __byte_perm(0x03020100, 0x0c080604, mag >> 16);
++                const uint32_t n1  = __byte_perm(0xfdfeff00, 0xf4f8fafc, mag >> 16);
++                const uint32_t v0  = __byte_perm(p0, n0, sel);
++                const uint32_t v1  = __byte_perm(p1, n1, sel >> 16);
++                mmvq_mad_halves(sumi, mmvq_unpack_bytes(v0, 0xa280), mmvq_unpack_bytes(qy[k],     0x9180));
++                mmvq_mad_halves(sumi, mmvq_unpack_bytes(v1, 0xa280), mmvq_unpack_bytes(qy[k],     0xb3a2));
++                mmvq_mad_halves(sumi, mmvq_unpack_bytes(v0, 0xb391), mmvq_unpack_bytes(qy[k + 4], 0x9180));
++                mmvq_mad_halves(sumi, mmvq_unpack_bytes(v1, 0xb391), mmvq_unpack_bytes(qy[k + 4], 0xb3a2));
+             }
+-            tmp[i] += ggml_cuda_e8m0_to_fp32(e)*dy*sumi;
++            tmp[i] += ggml_cuda_e8m0_to_fp32(e)*dy*(__int_as_float(sumi) - flt_zero);
+         }
+     }
+ 
+@@ -1844,9 +1857,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         if constexpr (type == GGML_TYPE_MXFP4) {
+             constexpr int rows_per_group = 4;
+             if (table_id == MMVQ_PARAMETERS_MAXWELL && !mmvq_has_fusion(fusion) && !fusion.shared_up && type_dst == GGML_TYPE_F32 &&
+-                    nrows_x % (2*rows_per_group) == 0 && (uintptr_t) vx % 4 == 0) {
++                    nrows_x % (4*rows_per_group) == 0 && (uintptr_t) vx % 4 == 0) {
+                 const ggml_cuda_kernel_launch_params launch_params = {
+-                    dim3(nrows_x/(2*rows_per_group), nchannels_dst, 1), dim3(warp_size, ncols_dst, 1), 0, stream};
++                    dim3(nrows_x/(4*rows_per_group), nchannels_dst, 1), dim3(warp_size, ncols_dst, 1), 0, stream};
+                 ggml_cuda_kernel_launch(mul_mat_vec_mxfp4_moe_wide<rows_per_group>, launch_params,
+                     vx, vy, ids, (float *) dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                     stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_stride);

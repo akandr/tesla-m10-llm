@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:55 +0100
+Subject: [PATCH] ggml: keep the segments of a reshaped recurrent state
+
+With --spec-draft-n-max 4 the state history has 8 columns, and the Meta
+backend took the split of the channels for a split of the columns over
+four GPUs. The server stopped with an assertion at start.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ ggml/src/ggml-backend-meta.cpp | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 016ddf8..63f5790 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -12,6 +12,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <atomic>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <set>
+@@ -879,7 +880,26 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         //return {GGML_BACKEND_SPLIT_AXIS_UNKNOWN, {0}, {1}, 1};
+     };
+ 
+-    auto handle_reshape = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
++    std::function<ggml_backend_meta_split_state(const std::vector<ggml_backend_meta_split_state> &)> handle_reshape =
++            [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
++        // The rows of a recurrent state can be a history of columns, [n*k] -> [n, k]. The slices are parts of every column, but
++        // with k a multiple of the number of devices they could be whole columns as well. The segments tell, and only the
++        // state tensor itself has them.
++        if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[0].n_segments == 1 && src_ss[0].nr[0] == 1 && tensor->ne[0] < tensor->src[0]->ne[0]) {
++            const ggml_tensor * root = tensor->src[0];
++            while (root->src[0] != nullptr && root->src[0]->ne[0] == root->ne[0] &&
++                    (root->op == GGML_OP_RESHAPE || root->op == GGML_OP_VIEW || root->op == GGML_OP_GET_ROWS)) {
++                root = root->src[0];
++            }
++            if (root != tensor->src[0] && root->op == GGML_OP_NONE && ggml_backend_buffer_is_meta(root->buffer)) {
++                const ggml_backend_meta_split_state state = ggml_backend_meta_get_split_state(root, /*assume_sync =*/ true);
++                if (state.axis == GGML_BACKEND_SPLIT_AXIS_0 && state.n_segments > 1) {
++                    std::vector<ggml_backend_meta_split_state> root_ss = src_ss;
++                    root_ss[0] = state;
++                    return handle_reshape(root_ss);
++                }
++            }
++        }
+         switch (src_ss[0].axis) {
+             case GGML_BACKEND_SPLIT_AXIS_0:
+             case GGML_BACKEND_SPLIT_AXIS_1:

@@ -18,7 +18,8 @@ esac
 
 export LLAMA_NEMOCHONK_TENSOR=1            # allow -sm tensor for this architecture
 export GGML_CUDA_GRAPH_FORCE=1             # CUDA graphs on a GPU older than Volta
-export GGML_CUDA_AR_BF16_THRESHOLD=0       # partial sums travel as F32
+export GGML_CUDA_AR_BF16_THRESHOLD=0       # partial sums travel in 16 bits ...
+export GGML_CUDA_AR_E6M9_THRESHOLD=1       # ... with 10 significant ones
 export GGML_CUDA_AR_HOST_SUM=4194304       # the host adds payloads of 4 MiB and more
 
 # experts: all of them in host RAM, copies on the GPUs that follow the text
@@ -38,10 +39,16 @@ export GGML_CUDA_FATTN_TILE_SPARSE_RATIO=4 # skip the keys that the indexer did 
 export GGML_CUDA_INDEXER_GEMM=64           # indexer through SGEMM from 64 tokens
 export GGML_CUDA_INDEXER_KEY=1             # one thread per key below 8 tokens
 
-export LLAMA_MTP_OUT_ROWS=1                # the MTP block computes output rows only
+# drafts of the MTP block
+export LLAMA_MTP_OUT_ROWS=1                # the block computes output rows only
+export LLAMA_MTP_MERGE_CATCH_UP=1          # the tokens of the last step run together with the next draft
+export LLAMA_MTP_HEAD_IDS=$here/nemochonk-draft-ids.txt # output rows of 32768 frequent tokens
+export LLAMA_MTP_P_NEXT=0.95               # a further token only if the draft is this likely so far
+export LLAMA_GRAPH_SLOTS=6                 # a graph for every batch size up to 6 tokens
+
 export LLAMA_ROUTER_BF16=1                 # the F32 routers hold BF16 values, the GPUs get them as BF16
 
 exec "${LLAMA:?}"/llama-server -m "${MODELS:?}"/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf \
     -c $context $batch -ngl 99 -sm tensor --fit off -lm dio -lzm off -t 4 -fa on -np 1 --jinja \
     -ot 'blk[.][0-9]+[.]ffn_(up_exps|down_exps|gate_inp)[.]weight=CPU' --cache-ram 6144 \
-    --spec-type draft-mtp --spec-draft-n-max 1 "$@"
+    --spec-type draft-mtp --spec-draft-n-max 3 "$@"

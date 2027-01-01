@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+Date: Thu, 31 Dec 2026 18:08:56 +0100
+Subject: [PATCH] speculative: draft more tokens after confident ones
+
+The dense weights are read once per step, so a further token costs a
+quarter of a step. It pays off if it is accepted in about half of the
+cases.
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Artur Andrzejczak <andrzejczak.artur@gmail.com>
+---
+ common/speculative.cpp | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 7df8580..28ebad2 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2009,6 +2009,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     // call to pair with, so it's stashed here until that next call fires.
+     std::vector<std::vector<float>> pending_h;   // [n_seq][n_embd]
+ 
++    std::vector<float>   p_draft; // [n_seq] product of the probabilities of the drafted tokens
+     std::vector<int32_t> i_batch_beg;
+     std::vector<int32_t> i_batch_end;
+ 
+@@ -2108,6 +2109,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
+ 
+         i_last.assign(n_seq, -1);
++        p_draft.assign(n_seq, 0.0f);
+         i_batch_beg.assign(n_seq, -1);
+         i_batch_end.assign(n_seq, -1);
+ 
+@@ -2538,7 +2540,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                // LLAMA_MTP_P_NEXT: a further token is drafted only if the drafted ones are likely to be accepted together
++                static const float p_next = getenv("LLAMA_MTP_P_NEXT") ? (float) atof(getenv("LLAMA_MTP_P_NEXT")) : 0.0f;
++                p_draft[seq_id] = result.size() == 1 ? cur_p->data[0].p : p_draft[seq_id] * cur_p->data[0].p;
++
++                if (params.n_max <= (int) result.size() || p_draft[seq_id] < p_next) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
